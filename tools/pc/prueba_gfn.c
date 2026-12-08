@@ -11,22 +11,10 @@
 #include "idioma.h"
 #include "red.h"
 
-#include <mbedtls/ssl.h>
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
-
-// red.c le pone a mbedTLS la tolerancia de la hora de la consola; en la PC curl no usa mbedTLS (y el servidor
-// falso es HTTP), asi que esto nunca se llama.
-void mbedtls_ssl_conf_verify(mbedtls_ssl_config *conf, int (*f_vrfy)(void *, mbedtls_x509_crt *, int, uint32_t *),
-                             void *p_vrfy)
-{
-   (void)conf;
-   (void)f_vrfy;
-   (void)p_vrfy;
-}
 
 static GfnInfo sInfo;
 
@@ -86,6 +74,8 @@ int main(int argc, char **argv)
             break;
          case GFN_ERROR:
             printf("ESTADO ERROR | %s | %s\n", sInfo.error, sInfo.detalle);
+            break;
+         default: // (la partida: prueba_partida.c)
             break;
          }
          if (sInfo.estado == GFN_LISTO) {

@@ -11,7 +11,7 @@ files, the GPL is [LICENSE](LICENSE)).
 | NV12-to-RGB shader from [moonlight-wiiu](https://github.com/GaryOderNichts/moonlight-wiiu) (GaryOderNichts), unchanged | `wiiu/uforce/source/shaders/display.h`; its source in `wiiu/uforce/shaders_fuente/` | GPL-3.0 ([LICENSE](LICENSE)) |
 | [QR Code generator library](https://www.nayuki.io/page/qr-code-generator-library) (Project Nayuki), C version, unchanged | `wiiu/uforce/source/qrcodegen.c`, `qrcodegen.h` | MIT (top of the files) |
 | [stb_image](https://github.com/nothings/stb) 2.34 (Sean Barrett) | `wiiu/uforce/source/stb_image.h` | MIT or public domain (end of the file) |
-| [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) 2.28.8, changed: DTLS-SRTP on, no `timing.c`, a Wii U entropy source ([patches](wiiu/libs/parches/)) | `wiiu/libs/wiiu` | Apache-2.0 ([licenses/mbedtls-Apache-2.0.txt](licenses/mbedtls-Apache-2.0.txt)) |
+| [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) 2.28.8, changed: DTLS-SRTP on, no `timing.c`, a Wii U entropy source ([patches](wiiu/libs/parches/)) | `wiiu/libs/wiiu`, `wiiu/libs/pc` (the PC build, for the tests in `tools/pc`) | Apache-2.0 ([licenses/mbedtls-Apache-2.0.txt](licenses/mbedtls-Apache-2.0.txt)) |
 | [curl](https://curl.se) 8.7.1 | `wiiu/libs/wiiu` | curl licence ([licenses/curl.txt](licenses/curl.txt)) |
 | [FreeType](https://freetype.org) 2.14.1, used under the FreeType License | devkitPro portlibs | FTL ([licenses/freetype-FTL.txt](licenses/freetype-FTL.txt)) |
 | [zlib](https://zlib.net) 1.3.1 | devkitPro portlibs | zlib ([licenses/zlib.txt](licenses/zlib.txt)) |
@@ -39,10 +39,11 @@ store and the Mozilla CA bundle that comes with devkitPro's MSYS2), used to chec
 
 ## Tools for the PC (not shipped)
 
-`tools/gfn_restest.py` and `tools/gfn_falso.py` use [aiortc](https://github.com/aiortc/aiortc) and
+`tools/gfn_restest.py`, `tools/gfn_falso.py` and `tools/pc/probar_fase2.py` use [aiortc](https://github.com/aiortc/aiortc) and
 [PyAV](https://github.com/PyAV-Org/PyAV); `tools/arte/hacer_arte.py` uses [Pillow](https://python-pillow.org) and
-the Aileron font that comes with it ([dotcolon.net](https://dotcolon.net/fonts/aileron)); `tools/pc/prueba_gfn.exe`
-links MSYS2's [curl](https://curl.se). Install them separately.
+the Aileron font that comes with it ([dotcolon.net](https://dotcolon.net/fonts/aileron)); `tools/pc/prueba_gfn.exe` and
+`prueba_partida.exe` link MSYS2's [curl](https://curl.se) and the PC build of Mbed TLS above. Install the
+Python packages and MSYS2's curl separately.
 
 ## Trademarks
 

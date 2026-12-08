@@ -1,5 +1,5 @@
 #-------------------------------------------------------------------------------
-# UForce: GeForce NOW en la Wii U (fase 1: inicio de sesion y biblioteca). Plantilla estandar de wut.
+# UForce: GeForce NOW en la Wii U (fase 2: sesion, biblioteca y video). Plantilla estandar de wut.
 # Compilar: C:\devkitPro\msys2\usr\bin\bash.exe -lc "make -C /c/wiiu-projects/wup-UForce/wiiu/uforce"
 #-------------------------------------------------------------------------------
 .SUFFIXES:
@@ -22,7 +22,7 @@ include $(DEVKITPRO)/wut/share/wut_rules
 
 TARGET		:=	uforce
 BUILD		:=	build
-SOURCES		:=	source
+SOURCES		:=	source source/rtc
 DATA		:=
 INCLUDES	:=	include
 CONTENT		:=

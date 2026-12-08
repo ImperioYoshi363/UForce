@@ -23,9 +23,7 @@
 
 // GeForce NOW se habla como su cliente web (play.geforcenow.com), asi que por omision se dice Chrome; gfn.c manda
 // otra en el inicio de sesion (la de la Steam Deck, como OpenNOW-Vita y Kasumi).
-#define AGENTE                                                                                                  \
-   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 "        \
-   "Safari/537.36"
+#define AGENTE RED_AGENTE
 
 static CURL *sCurl[RED_CANALES]; // uno por hilo (curl no deja usar el mismo desde dos a la vez)
 static volatile int sCancelado;
@@ -248,6 +246,49 @@ int red_pedir_en(int canal, const char *metodo, const char *url, const char *cue
    }
    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &r->estado);
    return 0;
+}
+
+void *red_conexion(const char *url, char *error, int maxError)
+{
+   if (sCancelado) {
+      snprintf(error, (size_t)maxError, "cancelado");
+      return NULL;
+   }
+   CURL *c = curl_easy_init();
+   if (!c) {
+      snprintf(error, (size_t)maxError, "curl_easy_init fallo");
+      return NULL;
+   }
+   struct curl_blob raices = {(void *)CERTIFICADOS_RAIZ, sizeof(CERTIFICADOS_RAIZ) - 1, CURL_BLOB_NOCOPY};
+   char errbuf[CURL_ERROR_SIZE];
+   errbuf[0] = 0;
+   curl_easy_setopt(c, CURLOPT_URL, url);
+   curl_easy_setopt(c, CURLOPT_CONNECT_ONLY, 1L);
+   curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &raices);
+   curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
+   curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
+   curl_easy_setopt(c, CURLOPT_SSL_CTX_FUNCTION, preparar_tls);
+   curl_easy_setopt(c, CURLOPT_IPRESOLVE, (long)CURL_IPRESOLVE_V4);
+   curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L);
+   curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+   curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf);
+   sAdelanto = 0;
+   CURLcode res = curl_easy_perform(c);
+   curl_easy_setopt(c, CURLOPT_ERRORBUFFER, NULL);
+   if (res != CURLE_OK) {
+      snprintf(error, (size_t)maxError, "%s", errbuf[0] ? errbuf : curl_easy_strerror(res));
+      WHBLogPrintf("red: conexion a %.60s... fallo: %s", url, error);
+      curl_easy_cleanup(c);
+      return NULL;
+   }
+   return c;
+}
+
+void red_conexion_cerrar(void *c)
+{
+   if (c) {
+      curl_easy_cleanup((CURL *)c);
+   }
 }
 
 void red_liberar(RedRespuesta *r)

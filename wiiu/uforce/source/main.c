@@ -1,17 +1,20 @@
-// UForce: GeForce NOW en la Wii U. Fase 1: inicio de sesion con codigo (y QR) en la pagina de NVIDIA, la biblioteca
-// de la cuenta con sus caratulas, buscador con teclado en pantalla y opciones (idioma, actualizar, cerrar sesion).
-// Jugar llega en la fase 2.
+// UForce: GeForce NOW en la Wii U. Inicio de sesion con codigo (y QR) en la pagina de NVIDIA, la biblioteca de la
+// cuenta con sus caratulas, buscador con teclado en pantalla y opciones (idioma, actualizar, cerrar sesion). Fase 2:
+// jugar (la sesion, la fila y el video H.264 en la TV y el GamePad); el sonido y los controles llegan en la fase 3.
 //
 // Pantallas en TV y GamePad; el registro va por UDP (tools/udp_log.py de GreenU en la PC). En SD:/wiiu/uforce/ se
 // guardan la sesion (cuenta.json), los ajustes (ajustes.txt), las caratulas (caratulas/) y los pasos del ultimo
 // cierre de la app (salida.txt). Basado en la pantalla de GreenU.
 #include "ajustes.h"
 #include "caratulas.h"
+#include "decodificador.h"
 #include "gfn.h"
 #include "gpu.h"
 #include "idioma.h"
+#include "plat_wiiu.h"
 #include "qrcodegen.h"
 #include "red.h"
+#include "stream.h"
 #include "texto.h"
 
 #include <coreinit/thread.h>
@@ -32,7 +35,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#define VERSION "0.1"
+#define VERSION "0.2"
 #define CARPETA_APP "fs:/vol/external01/wiiu/uforce"
 #define ARCHIVO_SALIDA CARPETA_APP "/salida.txt"
 
@@ -63,6 +66,8 @@
 #define TECLADO_X  224.0f // (1280 - (10 x 76 + 9 x 8)) / 2
 #define TECLADO_Y  372.0f
 
+#define SALIR_MS 1500 // mantener - y + para dejar de jugar
+
 enum
 {
    OPC_IDIOMA,
@@ -74,7 +79,7 @@ enum
 #define OPC_PASO 64.0f
 #define OPC_ALTO 56.0f
 
-// Ficha del juego (A en la lista): caratula grande, tiendas y el aviso de la fase 2.
+// Ficha del juego (A en la lista): caratula grande y las tiendas desde las que se puede jugar.
 #define FICHA_X     190.0f
 #define FICHA_Y     130.0f
 #define FICHA_W     900.0f
@@ -108,15 +113,133 @@ typedef struct
    uint64_t avisoHasta;
    uint32_t cuadro;
    int tocando;
+   // partida
+   uint64_t jugandoDesde;
+   uint64_t salirDesde; // desde cuando se mantienen - y + (0 = no)
+   int verEstad;        // tocar la pantalla del GamePad: numeros de la conexion encima del video
 } Ui;
+
+typedef struct
+{
+   int ok;                  // el decodificador abrio en la prueba al empezar la app
+   int reiniciar;           // empezo una partida: abrir el decodificador en cuanto la app este al frente
+   const FrameNV12 *cuadro; // ultimo cuadro decodificado (NULL = todavia ninguno)
+   double ts;
+   uint32_t decodificados, errores;
+   int32_t ultimoError;
+   uint64_t ticks, ticksMax; // tiempo de decodificacion en la ventana de 1 s
+   uint32_t ventanaCuadros;
+   uint64_t ventanaDesde;
+   uint64_t bytesAntes;      // bytes de video que habian llegado al empezar la ventana
+   float fps, msDecodificar, msMax, mbps;
+} Video;
 
 static GfnInfo sInfo;
 static Ui sUi;
+static Video sVideo;
 
 static void avisar(const char *msg, uint32_t ms)
 {
    snprintf(sUi.aviso, sizeof(sUi.aviso), "%s", msg);
    sUi.avisoHasta = gfn_ahora_ms() + ms;
+}
+
+// ---------------------------------------------------------------- video
+
+// Decodifica lo que haya llegado y se muestra el ultimo. Normalmente es un cuadro por vuelta (8.2 ms de los 16.7
+// del vsync). Si el Wi-Fi se atoro y luego llego todo de golpe, se decodifican seguidos sin mostrarlos, hasta
+// DECODIFICAR_MAX_MS por vuelta, para alcanzar al presente (stream.c guarda hasta 24 cuadros).
+#define DECODIFICAR_MAX_MS 100
+
+static void decodificar(void)
+{
+   StCuadro c;
+   if (!dec_abierto()) {
+      while (stream_tomar_cuadro(&c)) {
+         stream_soltar_cuadro();
+      }
+      return;
+   }
+   OSTime desde = OSGetTime();
+   while (OSGetTime() - desde < (OSTime)OSMillisecondsToTicks(DECODIFICAR_MAX_MS) && stream_tomar_cuadro(&c)) {
+      uint64_t t = 0;
+      int32_t r = dec_decode(c.datos, (uint32_t)c.largo, sVideo.ts, &t);
+      stream_soltar_cuadro();
+      sVideo.ts += 1.0 / 60.0;
+      sVideo.decodificados++;
+      sVideo.ventanaCuadros++;
+      sVideo.ticks += t;
+      if (t > sVideo.ticksMax) {
+         sVideo.ticksMax = t;
+      }
+      if ((r & ~0xFF) != 0) {
+         sVideo.errores++;
+         if (sVideo.errores <= 10 || r != sVideo.ultimoError) {
+            WHBLogPrintf("video: el decodificador fallo con 0x%X (%u bytes, %s)", (unsigned)r, (unsigned)c.largo,
+                         c.clave ? "IDR" : "no IDR");
+         }
+         sVideo.ultimoError = r;
+         stream_pedir_clave();
+         break;
+      }
+   }
+   const FrameNV12 *f = dec_frame();
+   if (f) {
+      if (!sVideo.cuadro) {
+         WHBLogPrintf("video: primer cuadro decodificado: %dx%d (pitch %d)", (int)f->width, (int)f->height,
+                      (int)f->pitch);
+      }
+      sVideo.cuadro = f;
+   }
+   uint64_t ahora = gfn_ahora_ms();
+   if (ahora - sVideo.ventanaDesde >= 1000) {
+      float seg = (float)(ahora - sVideo.ventanaDesde) / 1000.0f;
+      PcEstad s;
+      uint32_t cola, desbordes;
+      stream_estad(&s, &cola, &desbordes);
+      if (s.bytesVideo >= sVideo.bytesAntes) {
+         sVideo.mbps = (float)(s.bytesVideo - sVideo.bytesAntes) * 8.0f / 1000000.0f / seg;
+      }
+      sVideo.bytesAntes = s.bytesVideo;
+      sVideo.fps = (float)sVideo.ventanaCuadros / seg;
+      sVideo.msDecodificar =
+         sVideo.ventanaCuadros ? (float)OSTicksToMicroseconds(sVideo.ticks) / 1000.0f / (float)sVideo.ventanaCuadros
+                               : 0.0f;
+      sVideo.msMax = (float)OSTicksToMicroseconds(sVideo.ticksMax) / 1000.0f;
+      sVideo.ventanaCuadros = 0;
+      sVideo.ticks = sVideo.ticksMax = 0;
+      sVideo.ventanaDesde = ahora;
+   }
+}
+
+// El decodificador solo esta abierto durante la partida: se abre al empezar cada una (nada de la anterior) y se
+// cierra al terminar. Las dos cosas solo con la app al frente (en segundo plano dec_close no responde).
+static void video_cerrar(void)
+{
+   if (dec_abierto()) {
+      dec_close();
+      WHBLogPrint("video: decodificador cerrado");
+   }
+   sVideo.cuadro = NULL;
+}
+
+static void video_reiniciar(void)
+{
+   video_cerrar();
+   if (sVideo.ok) {
+      char info[160];
+      if (dec_open(info, sizeof(info)) != 0) {
+         WHBLogPrintf("video: %s", info);
+         avisar(T("El decodificador de video de la consola no abrió (ver el registro)"), 4000);
+      }
+   }
+   sVideo.cuadro = NULL;
+   sVideo.ts = 0.0;
+   sVideo.decodificados = sVideo.errores = 0;
+   sVideo.ventanaCuadros = 0;
+   sVideo.ventanaDesde = gfn_ahora_ms();
+   sVideo.bytesAntes = 0;
+   sVideo.fps = sVideo.msDecodificar = sVideo.msMax = sVideo.mbps = 0.0f;
 }
 
 // ---------------------------------------------------------------- QR del inicio de sesion
@@ -637,7 +760,8 @@ static void pantalla_ficha(void)
       y += TIENDA_ALTO;
    }
    texto_parrafo(FICHA_X + 30, FICHA_Y + FICHA_H - 110, FICHA_W - 60, 22, AMARILLO,
-                 T("Jugar llega en la fase 2 de UForce. Por ahora la app inicia sesión y muestra tu biblioteca."));
+                 T("Fase 2 de UForce: por ahora solo se ve el juego. El sonido y los controles llegan en la fase "
+                   "3."));
 }
 
 static void pantalla_teclado(void)
@@ -726,8 +850,87 @@ static void pantalla_error(void)
    texto_centrado(640, 560, 28, BLANCO, T("Presiona A para intentar de nuevo"));
 }
 
+static void pantalla_preparando(void)
+{
+   centrado_que_quepa(640, 170, 40, 1180, BLANCO, sInfo.juego);
+   texto_centrado(640, 270, 30, CLARO, sInfo.paso);
+   if (sInfo.fila > 0) {
+      char l[96];
+      snprintf(l, sizeof(l), T("Tu lugar en la fila: %d"), sInfo.fila);
+      texto_centrado(640, 326, 34, ACENTO, l);
+   }
+   puntos(640, 400);
+   if (sInfo.lugarJuego[0]) {
+      char l[128];
+      snprintf(l, sizeof(l), T("Servidor del juego: %s"), sInfo.lugarJuego);
+      texto_centrado(640, 470, 22, GRIS, l);
+   } else {
+      texto_centrado(640, 470, 22, GRIS, T("Con la cuenta gratis puede haber fila y un anuncio antes de jugar."));
+   }
+}
+
+static void pantalla_fin(void)
+{
+   centrado_que_quepa(640, 130, 30, 1180, GRIS, sInfo.juego);
+   texto_centrado(640, 190, 38, sInfo.detalle[0] ? ROJO : BLANCO, sInfo.error);
+   texto_parrafo(140, 270, 1000, 26, GRIS, sInfo.detalle);
+   texto_centrado(640, 560, 28, BLANCO, T("Presiona A para volver a la lista"));
+}
+
+// Lo que va encima del video: avisos al empezar, la barra de "saliendo" y los numeros (si se piden).
+static void encima_del_video(void)
+{
+   uint64_t ahora = gfn_ahora_ms();
+   if (!sVideo.cuadro) {
+      texto_centrado(640, 330, 30, CLARO, T("Conectando el video..."));
+      puntos(640, 390);
+   }
+   if (sUi.salirDesde) {
+      float p = (float)(ahora - sUi.salirDesde) / (float)SALIR_MS;
+      gpu_rect(340, 300, 600, 120, 0x000000, 0.8f);
+      texto_centrado(640, 318, 28, BLANCO, T("Saliendo del juego..."));
+      gpu_rect(380, 376, 520, 14, PANEL2, 1.0f);
+      gpu_rect(380, 376, 520 * (p > 1.0f ? 1.0f : p), 14, ACENTO, 1.0f);
+   } else if (ahora - sUi.jugandoDesde < 6000) {
+      gpu_rect(300, 640, 680, 52, 0x000000, 0.7f);
+      texto_centrado(640, 651, 24, CLARO, T("Mantén - y + para salir del juego"));
+   }
+   if (sUi.verEstad) {
+      PcEstad s;
+      uint32_t cola, desbordes;
+      stream_estad(&s, &cola, &desbordes);
+      char l[160];
+      gpu_rect(16, 16, 620, 150, 0x000000, 0.65f);
+      snprintf(l, sizeof(l), "%.0f fps   decodificar %.1f ms (máx %.1f)   errores %u", sVideo.fps,
+               sVideo.msDecodificar, sVideo.msMax, (unsigned)sVideo.errores);
+      texto(28, 24, 20, BLANCO, l);
+      snprintf(l, sizeof(l), "%.1f Mbps   paquetes %u   tirados %u   NACK %u (recuperados %u)", sVideo.mbps,
+               (unsigned)s.paqVideo, (unsigned)s.tirados, (unsigned)s.nacks, (unsigned)s.recuperados);
+      texto(28, 54, 20, BLANCO, l);
+      snprintf(l, sizeof(l), "RTX %u (relleno %u)   transport-cc %u   PLI %u", (unsigned)s.rtx,
+               (unsigned)s.rtxRelleno, (unsigned)s.twcc, (unsigned)s.plis);
+      texto(28, 84, 20, BLANCO, l);
+      snprintf(l, sizeof(l), "ida y vuelta %u ms   cola %u   desbordes %u", (unsigned)s.rttMs, (unsigned)cola,
+               (unsigned)desbordes);
+      texto(28, 114, 20, BLANCO, l);
+   }
+}
+
 static void dibujar(void)
 {
+   // el video se ve en cuanto llega (el hilo de red pasa a GFN_JUGANDO un momento despues)
+   int conVideo = sVideo.cuadro && stream_estado(NULL, 0) == ST_JUGANDO;
+   if (sInfo.estado == GFN_JUGANDO || (sInfo.estado == GFN_PREPARANDO && conVideo)) {
+      if (sVideo.cuadro) {
+         gpu_video(sVideo.cuadro, 0, 0, GPU_ANCHO, GPU_ALTO);
+      }
+      encima_del_video();
+      if (gfn_ahora_ms() < sUi.avisoHasta) {
+         gpu_rect(140, 594, 1000, 54, 0x000000, 0.85f);
+         texto_centrado(640, 605, 26, AMARILLO, sUi.aviso);
+      }
+      return;
+   }
    encabezado();
    switch (sInfo.estado) {
    case GFN_TRABAJANDO:
@@ -766,6 +969,16 @@ static void dibujar(void)
       } else {
          pie(T("A: reintentar     X: cerrar sesión     +: opciones"));
       }
+      break;
+   case GFN_PREPARANDO:
+      pantalla_preparando();
+      pie(T("B: cancelar"));
+      break;
+   case GFN_JUGANDO: // (arriba)
+      break;
+   case GFN_FIN_JUEGO:
+      pantalla_fin();
+      pie(T("A: volver"));
       break;
    }
    if (gfn_ahora_ms() < sUi.avisoHasta) {
@@ -935,8 +1148,36 @@ static void jugar(void)
 {
    const GfnJuego *j = &sInfo.juegos[sUi.vis[sUi.sel]];
    const GfnVariante *v = &j->var[sUi.fichaVar];
-   WHBLogPrintf("A en %s: %s, appId %s (jugar llega en la fase 2)", j->nombre, v->tienda, v->id);
-   avisar(T("Jugar todavía no está disponible: llega en la fase 2 de UForce."), 3500);
+   if (!sVideo.ok) {
+      avisar(T("El decodificador de video de la consola no abrió (ver el registro)"), 4000);
+      return;
+   }
+   WHBLogPrintf("jugar %s: %s, appId %s", j->nombre, v->tienda, v->id);
+   sUi.ficha = 0;
+   gfn_jugar(sUi.vis[sUi.sel], sUi.fichaVar);
+}
+
+// Durante la partida (fase 2 = solo video): mantener - y + para salir; tocar la pantalla del GamePad muestra u
+// oculta los numeros de la conexion. Los controles le llegan al juego en la fase 3.
+static void botones_juego(const VPADStatus *st, uint64_t ahora)
+{
+   const uint32_t SALIR = VPAD_BUTTON_MINUS | VPAD_BUTTON_PLUS;
+   if ((st->hold & SALIR) == SALIR) {
+      if (!sUi.salirDesde) {
+         sUi.salirDesde = ahora;
+      } else if (ahora - sUi.salirDesde >= SALIR_MS) {
+         sUi.salirDesde = 0;
+         WHBLogPrint("saliendo del juego (- y +)");
+         gfn_dejar();
+      }
+   } else {
+      sUi.salirDesde = 0;
+   }
+   int toca = st->tpNormal.touched != 0;
+   if (toca && !sUi.tocando) {
+      sUi.verEstad = !sUi.verEstad;
+   }
+   sUi.tocando = toca;
 }
 
 static void cambiar_idioma(int d)
@@ -1160,10 +1401,25 @@ static void botones(void)
    mandos_pro_leer();
    juntar_pro(&st);
    uint64_t ahora = gfn_ahora_ms();
+   if (sInfo.estado == GFN_JUGANDO) {
+      botones_juego(&st, ahora);
+      return;
+   }
    float tx = 0, ty = 0;
    int tocado = toque(&st, &tx, &ty);
    int d = direcciones(&st, ahora);
    switch (sInfo.estado) {
+   case GFN_PREPARANDO:
+      if (st.trigger & VPAD_BUTTON_B) {
+         WHBLogPrint("cancelado por el usuario");
+         gfn_dejar();
+      }
+      break;
+   case GFN_FIN_JUEGO:
+      if (st.trigger & VPAD_BUTTON_A) {
+         gfn_volver();
+      }
+      break;
    case GFN_LISTO:
       if (sUi.opciones) {
          botones_opciones(&st, d, ahora, tocado, tx, ty);
@@ -1300,8 +1556,10 @@ int main(int argc, char **argv)
    // Iniciar el sistema de sonido calla el sonido de carga de la Wii U, que si no se repite sin fin.
    AXInitParams audio = {.renderer = AX_INIT_RENDERER_48KHZ, .pipeline = AX_INIT_PIPELINE_SINGLE};
    AXInitWithParams(&audio);
+   plat_wiiu_memoria_red(); // antes de abrir sockets
    WHBLogUdpInit();
    WHBLogPrint("UForce " VERSION);
+   WHBLogPrintf("memoria de la red: %s", plat_wiiu_memoria_red_estado());
    salida_abrir();
    ProcUIRegisterCallback(PROCUI_CALLBACK_RELEASE, al_fondo, NULL, 100);
    ProcUIRegisterCallback(PROCUI_CALLBACK_ACQUIRE, al_frente, NULL, 100);
@@ -1320,7 +1578,13 @@ int main(int argc, char **argv)
       texto_iniciar(info, sizeof(info)); // si falla, se ve todo menos las letras
       WHBLogPrint(info);
    }
+   sVideo.ok = dec_open(info, sizeof(info)) == 0; // prueba: se vuelve a abrir en cada partida
+   WHBLogPrint(info);
+   if (sVideo.ok) {
+      dec_close();
+   }
    red_iniciar();
+   stream_iniciar();
    if (gfn_iniciar() != 0) {
       WHBLogPrint("no se pudo crear el hilo de red");
    }
@@ -1333,6 +1597,14 @@ int main(int argc, char **argv)
    while (WHBProcIsRunning()) {
       gfn_info(&sInfo);
       if ((int)sInfo.estado != ultimoEstado) {
+         if (sInfo.estado == GFN_PREPARANDO && ultimoEstado != GFN_JUGANDO) {
+            sVideo.reiniciar = 1; // (abajo, solo con la app al frente)
+            sUi.verEstad = 0;
+         }
+         if (sInfo.estado == GFN_JUGANDO) {
+            sUi.jugandoDesde = gfn_ahora_ms();
+            sUi.salirDesde = 0;
+         }
          if (sInfo.estado == GFN_LISTO) {
             lista_nueva();
          } else {
@@ -1343,11 +1615,23 @@ int main(int argc, char **argv)
          }
          ultimoEstado = (int)sInfo.estado;
       }
+      int enPartida = sInfo.estado == GFN_PREPARANDO || sInfo.estado == GFN_JUGANDO;
+      // las caratulas solo se bajan en la lista (durante la partida la conexion es para el video)
+      caratulas_pausar(enPartida);
       if (!sFrente) {
          OSSleepTicks(OSMillisecondsToTicks(16)); // en el menu HOME: nada de pantalla (ver al_fondo)
          continue;
       }
+      if (sVideo.reiniciar) {
+         sVideo.reiniciar = 0;
+         video_reiniciar();
+      } else if (dec_abierto() && !enPartida) {
+         video_cerrar(); // termino la partida
+      }
       botones();
+      if (enPartida) {
+         decodificar();
+      }
 
       if (!gpuOk) {
          OSSleepTicks(OSMillisecondsToTicks(16));
@@ -1368,12 +1652,24 @@ int main(int argc, char **argv)
    // Cerrar desde el menu HOME o al apagar: WHBProcIsRunning ya llamo a ProcUIShutdown y la app tiene que terminar
    // sola. Nada aqui puede esperar sin limite (la consola se quedaria en "cargando" para siempre).
    salida_empezar();
-   salida("cerrando (estado %d)", (int)sInfo.estado);
+   salida("cerrando (estado %d, memoria de la red %s)", (int)sInfo.estado, plat_wiiu_memoria_red_estado());
    caratulas_avisar_salida(); // que vaya parando mientras se cierra lo de la red
-   int redOk = gfn_terminar() == 0;
+   int redOk = gfn_terminar() == 0; // si se estaba jugando, cierra la sesion en la nube (hasta 3 s)
    salida("%s", redOk ? "hilo de red terminado" : "el hilo de red NO termino");
    int carOk = caratulas_terminar() == 0;
    salida("%s", carOk ? "hilo de caratulas terminado" : "el hilo de caratulas NO termino");
+   if (dec_abierto()) {
+      if (sFrente) {
+         video_cerrar();
+         salida("decodificador cerrado");
+      } else {
+         // se cerro desde el menu HOME en plena partida: en segundo plano el decodificador no responde (asi se
+         // trababa GreenU 1.0 al cerrar), asi que no se toca y lo libera el sistema al terminar la app
+         salida("decodificador abierto (partida): se deja al sistema");
+      }
+   } else {
+      salida("decodificador ya cerrado");
+   }
    if (redOk && carOk) {
       red_terminar(); // con un hilo todavia usandola no se toca
       salida("red cerrada");

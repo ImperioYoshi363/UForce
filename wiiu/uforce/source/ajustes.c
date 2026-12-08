@@ -5,6 +5,7 @@
 #include <whb/log.h>
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 
@@ -12,6 +13,7 @@
 #define ARCHIVO CARPETA "/ajustes.txt"
 
 static int sIdioma = -1;
+static int sKbps = -1, sTwcc = -1; // -1 = no estan en el archivo
 
 void ajustes_cargar(void)
 {
@@ -30,10 +32,15 @@ void ajustes_cargar(void)
       v[strcspn(v, " \t\r\n")] = 0;
       if (strcmp(l, "idioma") == 0) {
          sIdioma = idioma_de_clave(v);
+      } else if (strcmp(l, "kbps") == 0 && atoi(v) >= 1000 && atoi(v) <= 50000) {
+         sKbps = atoi(v);
+      } else if (strcmp(l, "twcc") == 0 && (strcmp(v, "0") == 0 || strcmp(v, "1") == 0)) {
+         sTwcc = atoi(v);
       }
    }
    fclose(f);
-   WHBLogPrintf("ajustes: idioma %s", sIdioma >= 0 ? idioma_clave(sIdioma) : "(el de la consola)");
+   WHBLogPrintf("ajustes: idioma %s, kbps %d, twcc %d (-1 = lo normal)",
+                sIdioma >= 0 ? idioma_clave(sIdioma) : "(el de la consola)", sKbps, sTwcc);
 }
 
 int ajustes_idioma(void)
@@ -53,11 +60,27 @@ static int guardar(void)
    if (sIdioma >= 0) {
       fprintf(f, "idioma=%s\n", idioma_clave(sIdioma));
    }
+   if (sKbps > 0) {
+      fprintf(f, "kbps=%d\n", sKbps);
+   }
+   if (sTwcc >= 0) {
+      fprintf(f, "twcc=%d\n", sTwcc);
+   }
    if (fclose(f) != 0) {
       WHBLogPrint("ajustes: no se pudo terminar de escribir ajustes.txt");
       return -1;
    }
    return 0;
+}
+
+int ajustes_kbps(int siFalta)
+{
+   return sKbps > 0 ? sKbps : siFalta;
+}
+
+int ajustes_twcc(int siFalta)
+{
+   return sTwcc >= 0 ? sTwcc : siFalta;
 }
 
 int ajustes_poner_idioma(int i)

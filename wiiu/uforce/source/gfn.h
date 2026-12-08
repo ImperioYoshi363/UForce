@@ -1,7 +1,8 @@
 // Cuenta de GeForce NOW: inicio de sesion con codigo (login.nvidia.com, RFC 8628, como OpenNOW-Vita y Kasumi), la
 // credencial larga guardada en la SD, el servidor que le toca a la cuenta (vpcId) y la biblioteca de juegos con sus
 // caratulas (games.geforce.com/graphql). Mismo protocolo que tools/gfn_restest.py. Todo corre en un hilo propio; la
-// pantalla lee una copia del estado con gfn_info().
+// pantalla lee una copia del estado con gfn_info(). Jugar (la sesion en CloudMatch, la fila y la conexion) esta en
+// partida.c, que corre en el mismo hilo.
 #pragma once
 #include <stdint.h>
 
@@ -11,6 +12,9 @@ typedef enum
    GFN_CODIGO,     // esperando que el usuario escriba el codigo en la pagina
    GFN_LISTO,      // sesion iniciada y biblioteca cargada
    GFN_ERROR,
+   GFN_PREPARANDO, // pidiendo un servidor, en la fila o conectando el video de 'juego': ver 'paso' y 'fila'
+   GFN_JUGANDO,    // llega el video (stream.h)
+   GFN_FIN_JUEGO,  // la partida termino o no se pudo empezar: 'error' y 'detalle' (vacios si la cerro el usuario)
 } GfnEstado;
 
 #define GFN_MAX_JUEGOS  300
@@ -45,6 +49,10 @@ typedef struct
    char detalle[320]; // GFN_ERROR: detalle tecnico
    char cuenta[64];   // nombre de la cuenta para el encabezado ("" si no se sabe)
    char servidor[32]; // vpcId: la zona de servidores de la cuenta ("NP-DAL-06")
+   // la partida (GFN_PREPARANDO / GFN_JUGANDO / GFN_FIN_JUEGO)
+   char juego[96];    // el nombre del juego
+   int fila;          // GFN_PREPARANDO: lugar en la fila (0 = no hay fila)
+   char lugarJuego[64]; // donde quedo el servidor ("NP-DAL-05, Dallas"; "" hasta saberlo)
    int numJuegos;
    GfnJuego juegos[GFN_MAX_JUEGOS];
 } GfnInfo;
@@ -58,7 +66,15 @@ void gfn_conectar(void);
 void gfn_cerrar_sesion(void);
 // Copia el estado actual a *info si cambio desde la ultima vez (compara info->version).
 void gfn_info(GfnInfo *info);
-// Detiene el hilo (para salir de la app), esperando hasta 5 s. -1 si el hilo no termino.
+// Empieza a jugar la variante 'variante' (su tienda) del juego 'indice' de la lista (GFN_LISTO -> GFN_PREPARANDO ->
+// GFN_JUGANDO).
+void gfn_jugar(int indice, int variante);
+// Deja de jugar (o cancela mientras se prepara): cierra la sesion en la nube y vuelve a GFN_LISTO.
+void gfn_dejar(void);
+// En GFN_FIN_JUEGO: volver a la lista.
+void gfn_volver(void);
+// Detiene el hilo (para salir de la app): si se esta jugando, espera hasta 3 s a que se cierre la sesion en la nube;
+// al hilo, hasta 5 s. -1 si el hilo no termino.
 int gfn_terminar(void);
 
 uint64_t gfn_ahora_ms(void);

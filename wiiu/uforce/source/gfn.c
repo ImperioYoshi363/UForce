@@ -1,7 +1,9 @@
 #include "gfn.h"
 
+#include "gfn_interno.h"
 #include "idioma.h"
 #include "json.h"
+#include "partida.h"
 #include "plat_wiiu.h"
 #include "red.h"
 
@@ -31,8 +33,8 @@
    "Chrome/128.0.0.0 Safari/537.36"
 // Lo demas se presenta como el cliente web (play.geforcenow.com).
 #define WEB_CLIENT_ID   "ec7e38d4-03af-4b58-b131-cfb0495903ab"
-#define WEB_VERSION     "2.0.89.154"
-#define PLAY            "https://play.geforcenow.com"
+#define WEB_VERSION     GFN_WEB_VERSION
+#define PLAY            GFN_PLAY
 // Los nombres del catalogo: en ingles (con es_MX la biblioteca respondio igual en la PC, pero en_US es lo probado).
 #define CATALOGO_IDIOMA "en_US"
 #define POR_PAGINA      200
@@ -53,6 +55,7 @@ enum
    PEDIDO_NADA,
    PEDIDO_CONECTAR,
    PEDIDO_CERRAR,
+   PEDIDO_JUGAR,
 };
 
 static OSThread *sHilo;
@@ -60,7 +63,10 @@ static uint8_t *sPila;
 static OSMutex sMutex;
 static volatile int sPedido;
 static volatile int sSalir;
+static volatile int sDejar;   // el usuario quiere dejar de jugar (o cancelar mientras se prepara)
+static volatile int sEnJuego; // el hilo de red esta en jugar()
 static GfnInfo sInfo; // protegido por sMutex
+static char sPedidoApp[16], sPedidoNombre[96]; // lo que pidio gfn_jugar (sMutex)
 
 // La cuenta. Solo los toca el hilo de red. Nunca van al registro.
 static char sDispositivo[40]; // x-device-id: el mismo siempre (se guarda en la SD)
@@ -100,6 +106,11 @@ static void poner_paso(const char *paso)
 
 static void poner_error(const char *error, const char *detalle)
 {
+   if (sEnJuego) {
+      // (renovar el token durante una partida: el error lo cuenta partida.c con su propio mensaje)
+      WHBLogPrintf("gfn: %s | %s", error, detalle ? detalle : "");
+      return;
+   }
    OSLockMutex(&sMutex);
    sInfo.estado = GFN_ERROR;
    snprintf(sInfo.error, sizeof(sInfo.error), "%s", T(error));
@@ -935,6 +946,114 @@ static void conectar(void)
    poner_listo();
 }
 
+// ---------------------------------------------------------------- jugar (partida.c, en este hilo)
+
+const char *gfn_i_jwt(void)
+{
+   return portador() ? portador() : "";
+}
+
+const char *gfn_i_dispositivo(void)
+{
+   return sDispositivo;
+}
+
+const char *gfn_i_cloudmatch(void)
+{
+   return sUrlCloudmatch;
+}
+
+int gfn_i_renovar(void)
+{
+   return renovar() == 0 ? 0 : -1;
+}
+
+int gfn_i_dejar(void)
+{
+   return sSalir || sDejar;
+}
+
+int gfn_i_esperar(uint32_t ms)
+{
+   while (ms > 0 && !gfn_i_dejar()) {
+      uint32_t p = ms > 50 ? 50 : ms;
+      OSSleepTicks(OSMillisecondsToTicks(p));
+      ms -= p;
+   }
+   return gfn_i_dejar();
+}
+
+void gfn_i_paso(const char *paso)
+{
+   OSLockMutex(&sMutex);
+   sInfo.estado = GFN_PREPARANDO;
+   snprintf(sInfo.paso, sizeof(sInfo.paso), "%s", T(paso));
+   sInfo.version++;
+   OSUnlockMutex(&sMutex);
+   WHBLogPrintf("juego: %s", paso);
+}
+
+void gfn_i_fila(int lugar)
+{
+   OSLockMutex(&sMutex);
+   sInfo.fila = lugar;
+   sInfo.version++;
+   OSUnlockMutex(&sMutex);
+}
+
+void gfn_i_lugar(const char *lugar)
+{
+   OSLockMutex(&sMutex);
+   snprintf(sInfo.lugarJuego, sizeof(sInfo.lugarJuego), "%s", lugar ? lugar : "");
+   sInfo.version++;
+   OSUnlockMutex(&sMutex);
+}
+
+void gfn_i_jugando(void)
+{
+   OSLockMutex(&sMutex);
+   sInfo.estado = GFN_JUGANDO;
+   sInfo.fila = 0;
+   sInfo.version++;
+   OSUnlockMutex(&sMutex);
+}
+
+void gfn_i_fin(const char *error, const char *detalle)
+{
+   OSLockMutex(&sMutex);
+   sInfo.estado = GFN_FIN_JUEGO;
+   sInfo.fila = 0;
+   snprintf(sInfo.error, sizeof(sInfo.error), "%s", T(error));
+   snprintf(sInfo.detalle, sizeof(sInfo.detalle), "%s", detalle ? T(detalle) : "");
+   sInfo.version++;
+   OSUnlockMutex(&sMutex);
+   WHBLogPrintf("juego: FIN: %s | %s", error, detalle ? detalle : "");
+}
+
+static void jugar(void)
+{
+   char app[16], nombre[96];
+   OSLockMutex(&sMutex);
+   snprintf(app, sizeof(app), "%s", sPedidoApp);
+   snprintf(nombre, sizeof(nombre), "%s", sPedidoNombre);
+   OSUnlockMutex(&sMutex);
+   int fin = 1;
+   if (!portador() || !sDispositivo[0]) {
+      gfn_i_fin("No hay sesión de GeForce NOW", "Presiona A para volver y actualiza la lista en Opciones (+).");
+   } else {
+      fin = partida_jugar(app, nombre);
+   }
+   if (!fin) {
+      OSLockMutex(&sMutex);
+      sInfo.estado = GFN_LISTO; // la cerro el usuario
+      sInfo.fila = 0;
+      sInfo.version++;
+      OSUnlockMutex(&sMutex);
+      WHBLogPrint("juego: de vuelta en la lista");
+   }
+   sDejar = 0;
+}
+
 static int hilo(int argc, void *argv)
 {
    (void)argc;
@@ -942,7 +1061,11 @@ static int hilo(int argc, void *argv)
    while (!sSalir) {
       int p = sPedido;
       sPedido = PEDIDO_NADA;
-      if (p == PEDIDO_CONECTAR) {
+      if (p == PEDIDO_JUGAR) {
+         sEnJuego = 1;
+         jugar();
+         sEnJuego = 0;
+      } else if (p == PEDIDO_CONECTAR) {
          conectar();
       } else if (p == PEDIDO_CERRAR) {
          WHBLogPrint("gfn: cerrando sesion");
@@ -990,10 +1113,56 @@ void gfn_cerrar_sesion(void)
    sPedido = PEDIDO_CERRAR;
 }
 
+void gfn_jugar(int indice, int variante)
+{
+   OSLockMutex(&sMutex);
+   if (sInfo.estado != GFN_LISTO || indice < 0 || indice >= sInfo.numJuegos) {
+      OSUnlockMutex(&sMutex);
+      return;
+   }
+   const GfnJuego *j = &sInfo.juegos[indice];
+   if (variante < 0 || variante >= j->numVariantes) {
+      variante = j->elegida;
+   }
+   snprintf(sPedidoApp, sizeof(sPedidoApp), "%s", j->var[variante].id);
+   snprintf(sPedidoNombre, sizeof(sPedidoNombre), "%s", j->nombre);
+   snprintf(sInfo.juego, sizeof(sInfo.juego), "%s", j->nombre);
+   sInfo.estado = GFN_PREPARANDO;
+   snprintf(sInfo.paso, sizeof(sInfo.paso), "%s", T("Preparando..."));
+   sInfo.error[0] = sInfo.detalle[0] = sInfo.lugarJuego[0] = 0;
+   sInfo.fila = 0;
+   sInfo.version++;
+   OSUnlockMutex(&sMutex);
+   sDejar = 0;
+   sPedido = PEDIDO_JUGAR;
+}
+
+void gfn_dejar(void)
+{
+   sDejar = 1;
+}
+
+void gfn_volver(void)
+{
+   OSLockMutex(&sMutex);
+   if (sInfo.estado == GFN_FIN_JUEGO) {
+      sInfo.estado = GFN_LISTO;
+      sInfo.version++;
+   }
+   OSUnlockMutex(&sMutex);
+}
+
 int gfn_terminar(void)
 {
    if (!sHilo) {
       return 0;
+   }
+   // si se esta jugando, que alcance a cerrar la sesion en la nube (DELETE) antes de cortar la red
+   if (sEnJuego || sPedido == PEDIDO_JUGAR) {
+      sDejar = 1;
+      for (int i = 0; i < 60 && (sEnJuego || sPedido == PEDIDO_JUGAR); i++) {
+         OSSleepTicks(OSMillisecondsToTicks(50));
+      }
    }
    sSalir = 1;
    red_cancelar();
