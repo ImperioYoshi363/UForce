@@ -1,0 +1,107 @@
+--- a/mbedtls-2.28.8/include/mbedtls/config.h
++++ b/mbedtls-2.28.8/include/mbedtls/config.h
+@@ -627,7 +627,7 @@
+  *
+  * Uncomment to use your own hardware entropy collector.
+  */
+-//#define MBEDTLS_ENTROPY_HARDWARE_ALT
++#define MBEDTLS_ENTROPY_HARDWARE_ALT
+ 
+ /**
+  * \def MBEDTLS_AES_ROM_TABLES
+@@ -1348,7 +1348,7 @@
+  *
+  * Uncomment this macro to disable the built-in platform entropy functions.
+  */
+-//#define MBEDTLS_NO_PLATFORM_ENTROPY
++#define MBEDTLS_NO_PLATFORM_ENTROPY
+ 
+ /**
+  * \def MBEDTLS_ENTROPY_FORCE_SHA256
+@@ -1606,7 +1606,7 @@
+  *
+  * Enable the checkup functions (*_self_test).
+  */
+-#define MBEDTLS_SELF_TEST
++//#define MBEDTLS_SELF_TEST
+ 
+ /**
+  * \def MBEDTLS_SHA256_SMALLER
+@@ -2069,7 +2069,7 @@
+  *
+  * Uncomment this to enable support for use_srtp extension.
+  */
+-//#define MBEDTLS_SSL_DTLS_SRTP
++#define MBEDTLS_SSL_DTLS_SRTP
+ 
+ /**
+  * \def MBEDTLS_SSL_DTLS_CLIENT_PORT_REUSE
+@@ -3189,7 +3189,7 @@
+  *
+  * This module provides networking routines.
+  */
+-#define MBEDTLS_NET_C
++//#define MBEDTLS_NET_C /* GreenU: sin net_sockets.c (solo Unix/Windows); curl y la app usan sus propios sockets */
+ 
+ /**
+  * \def MBEDTLS_OID_C
+@@ -3649,7 +3649,7 @@
+  *
+  * This module is used by the HAVEGE random number generator.
+  */
+-#define MBEDTLS_TIMING_C
++//#define MBEDTLS_TIMING_C /* GreenU: sin timing.c (solo Unix/Windows); los temporizadores DTLS los pone la app */
+ 
+ /**
+  * \def MBEDTLS_VERSION_C
+--- a/mbedtls-2.28.8/library/Makefile
++++ b/mbedtls-2.28.8/library/Makefile
+@@ -149,6 +149,7 @@
+ include ../3rdparty/Makefile.inc
+ LOCAL_CFLAGS+=$(THIRDPARTY_INCLUDES)
+ OBJS_CRYPTO+=$(THIRDPARTY_CRYPTO_OBJECTS)
++OBJS_CRYPTO+=entropy_wiiu.o
+ 
+ OBJS_X509= \
+ 	   certs.o \
+--- a/mbedtls-2.28.8/library/entropy_wiiu.c
++++ b/mbedtls-2.28.8/library/entropy_wiiu.c
+@@ -0,0 +1,38 @@
++/*
++ * GreenU: fuente de entropia de mbedTLS para la Wii U (MBEDTLS_ENTROPY_HARDWARE_ALT).
++ * La consola no ofrece un generador de numeros aleatorios a las apps; como el paquete de devkitPro, se usa el
++ * temporizador del sistema, pero midiendo la variacion (jitter) entre lecturas separadas por trabajo de largo
++ * variable y mezclando el reloj de pared. mbedTLS pasa todo por SHA-512 antes de usarlo.
++ */
++#include "common.h"
++
++#if defined(MBEDTLS_ENTROPY_HARDWARE_ALT) && defined(__WIIU__)
++
++#include <coreinit/time.h>
++#include <stddef.h>
++#include <stdint.h>
++
++int mbedtls_hardware_poll(void *data, unsigned char *output, size_t len, size_t *olen)
++{
++    (void) data;
++    static uint32_t estado = 0x9E3779B9u;
++    estado ^= (uint32_t) OSGetTime() ^ (uint32_t) ((uint64_t) OSGetTime() >> 32) ^ (uint32_t) (uintptr_t) output;
++    for (size_t i = 0; i < len; i++) {
++        uint32_t acc = estado;
++        for (int k = 0; k < 16; k++) {
++            uint32_t t0 = (uint32_t) OSGetSystemTick();
++            volatile uint32_t x = t0;
++            for (uint32_t j = 0; j < (t0 & 15u) + 1u; j++) {
++                x = x * 1103515245u + 12345u;
++            }
++            uint32_t t1 = (uint32_t) OSGetSystemTick();
++            acc = ((acc << 5) | (acc >> 27)) ^ (t1 - t0) ^ (t1 * 0x85EBCA6Bu) ^ x;
++        }
++        estado = acc * 0xC2B2AE35u + (uint32_t) i;
++        output[i] = (unsigned char) (acc ^ (acc >> 8) ^ (acc >> 16) ^ (acc >> 24));
++    }
++    *olen = len;
++    return 0;
++}
++
++#endif

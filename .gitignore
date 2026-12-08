@@ -1,0 +1,22 @@
+# Lo que sale de compilar (se vuelve a generar con make / build.sh)
+build/
+*.elf
+*.rpx
+*.wuhb
+*.exe
+__pycache__/
+
+# Capturas de video de GeForce NOW (grandes; se rehacen con gfn_restest.py test)
+videos/
+
+# Fuentes descargadas de mbedTLS y curl y su carpeta de compilacion (build_wiiu.sh las vuelve a bajar y compilar).
+# Las librerias ya compiladas (libs/wiiu) si se guardan: con ellas compila UForce sin rehacerlas.
+wiiu/libs/src/
+wiiu/libs/src-pc/
+wiiu/libs/build-curl/
+wiiu/libs/*.log
+
+# Datos privados, por si alguna vez se copian aqui (la sesion de NVIDIA y el registro con la IP)
+cuenta.json
+gfn_token.json
+*.log

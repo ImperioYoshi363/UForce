@@ -1,0 +1,12 @@
+Shader de NV12 a RGB (display.psh / display.vsh, ensamblador Latte) y su version compilada
+source/shaders/display.h (arreglo display_gsh, formato GFD). UForce lo usa para dibujar la interfaz (gpu.c).
+
+Tomados sin cambios de moonlight-wiiu de GaryOderNichts (licencia GPL-3.0):
+https://github.com/GaryOderNichts/moonlight-wiiu/tree/master/src/wiiu/shaders
+Por eso GreenU y UForce tambien se distribuyen bajo GPL-3.0 (copiados de wup-GreenU/wiiu/reproductor/shaders_fuente).
+
+Notas:
+- El vertex shader recibe in_pos (pixeles) e in_texCoord, y el uniforme u_screenSize = (1/ancho, 1/alto).
+- El pixel shader lee tex0 (plano Y, R8) y tex1 (plano UV, R8G8) y convierte con coeficientes BT.601 sin
+  expandir el rango limitado (16-235): los negros pueden verse un poco grises.
+- moonlight-wiiu lo compila con latte-assembler de decaf-emu (src/wiiu/shaders/build-shaders.sh).

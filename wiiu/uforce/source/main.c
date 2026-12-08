@@ -1,0 +1,1390 @@
+// UForce: GeForce NOW en la Wii U. Fase 1: inicio de sesion con codigo (y QR) en la pagina de NVIDIA, la biblioteca
+// de la cuenta con sus caratulas, buscador con teclado en pantalla y opciones (idioma, actualizar, cerrar sesion).
+// Jugar llega en la fase 2.
+//
+// Pantallas en TV y GamePad; el registro va por UDP (tools/udp_log.py de GreenU en la PC). En SD:/wiiu/uforce/ se
+// guardan la sesion (cuenta.json), los ajustes (ajustes.txt), las caratulas (caratulas/) y los pasos del ultimo
+// cierre de la app (salida.txt). Basado en la pantalla de GreenU.
+#include "ajustes.h"
+#include "caratulas.h"
+#include "gfn.h"
+#include "gpu.h"
+#include "idioma.h"
+#include "qrcodegen.h"
+#include "red.h"
+#include "texto.h"
+
+#include <coreinit/thread.h>
+#include <coreinit/time.h>
+#include <coreinit/userconfig.h>
+#include <padscore/kpad.h>
+#include <padscore/wpad.h>
+#include <proc_ui/procui.h>
+#include <sndcore2/core.h>
+#include <vpad/input.h>
+#include <whb/log.h>
+#include <whb/log_udp.h>
+#include <whb/proc.h>
+
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#define VERSION "0.1"
+#define CARPETA_APP "fs:/vol/external01/wiiu/uforce"
+#define ARCHIVO_SALIDA CARPETA_APP "/salida.txt"
+
+#define FONDO    0x0F1218
+#define PANEL    0x1A1F29
+#define PANEL2   0x272E3C
+#define ACENTO   0x4DA3FF
+#define BLANCO   0xF2F5F7
+#define CLARO    0xC8D0D4
+#define GRIS     0x95A3AB
+#define ROJO     0xFF7A70
+#define AMARILLO 0xFFD166
+
+// Cuadricula de caratulas: 7 x 2 de 140x210 (como la caja de un juego), con el nombre abajo.
+#define COLUMNAS  7
+#define FILAS     2
+#define CAR_W     140.0f
+#define CAR_H     210.0f
+#define PASO_X    164.0f
+#define PASO_Y    250.0f
+#define REJILLA_X 78.0f // (1280 - (7 x 140 + 6 x 24)) / 2
+#define REJILLA_Y 150.0f
+
+// Teclado en pantalla: 10 columnas de teclas de 76x50.
+#define TECLA_W    76.0f
+#define TECLA_H    50.0f
+#define TECLA_AIRE 8.0f
+#define TECLADO_X  224.0f // (1280 - (10 x 76 + 9 x 8)) / 2
+#define TECLADO_Y  372.0f
+
+enum
+{
+   OPC_IDIOMA,
+   OPC_ACTUALIZAR,
+   OPC_CERRAR,
+   NUM_OPCIONES
+};
+#define OPC_Y    246.0f // primera fila del panel de opciones
+#define OPC_PASO 64.0f
+#define OPC_ALTO 56.0f
+
+// Ficha del juego (A en la lista): caratula grande, tiendas y el aviso de la fase 2.
+#define FICHA_X     190.0f
+#define FICHA_Y     130.0f
+#define FICHA_W     900.0f
+#define FICHA_H     480.0f
+#define FICHA_TEXTO 450.0f // donde empieza la columna de texto
+#define TIENDA_ALTO 44.0f
+
+typedef struct
+{
+   // lista
+   int sel;                          // posicion en vis[] (lo que se ve con la busqueda)
+   int fila;                         // primera fila visible de la cuadricula
+   int vis[GFN_MAX_JUEGOS];          // indices de sInfo.juegos que coinciden con la busqueda
+   int numVis;
+   char busqueda[48];                // lo escrito (UTF-8)
+   char normas[GFN_MAX_JUEGOS][96];  // nombres para buscar (minusculas, sin acentos ni signos)
+   char cortos[GFN_MAX_JUEGOS][64];  // nombres recortados al ancho de la caratula ("" = falta calcular)
+   // teclado
+   int teclado;
+   int tcol, tfila;
+   // ficha del juego
+   int ficha;
+   int fichaVar;         // tienda elegida en la ficha
+   float fichaTiendasY;  // donde empezaron las filas de tiendas en el ultimo dibujo (para tocar)
+   // opciones
+   int opciones;
+   int opcion;
+   uint64_t cerrarHasta; // dos veces para cerrar sesion
+   // general
+   char aviso[200];
+   uint64_t avisoHasta;
+   uint32_t cuadro;
+   int tocando;
+} Ui;
+
+static GfnInfo sInfo;
+static Ui sUi;
+
+static void avisar(const char *msg, uint32_t ms)
+{
+   snprintf(sUi.aviso, sizeof(sUi.aviso), "%s", msg);
+   sUi.avisoHasta = gfn_ahora_ms() + ms;
+}
+
+// ---------------------------------------------------------------- QR del inicio de sesion
+
+// La pagina de NVIDIA con el codigo ya puesto (verification_uri_complete): escanearlo con el celular evita
+// escribir la direccion y el codigo. Si NVIDIA no la manda, el QR lleva solo a la pagina.
+static struct
+{
+   char texto[400];
+   int lado; // modulos por lado (0 = no hay QR)
+   uint8_t qr[qrcodegen_BUFFER_LEN_MAX];
+} sQr;
+static uint8_t sQrTmp[qrcodegen_BUFFER_LEN_MAX];
+
+static void qr_preparar(const char *t)
+{
+   if (strcmp(t, sQr.texto) == 0) {
+      return;
+   }
+   snprintf(sQr.texto, sizeof(sQr.texto), "%s", t);
+   sQr.lado = 0;
+   if (t[0] && strlen(t) < sizeof(sQr.texto) - 1
+       && qrcodegen_encodeText(t, sQrTmp, sQr.qr, qrcodegen_Ecc_MEDIUM, qrcodegen_VERSION_MIN, 15,
+                               qrcodegen_Mask_AUTO, true)) {
+      sQr.lado = qrcodegen_getSize(sQr.qr);
+   }
+   WHBLogPrintf("qr: %d modulos por lado (%u letras)", sQr.lado, (unsigned)strlen(t));
+}
+
+// El QR en un cuadro de 'lado' unidades, con su margen blanco de 4 modulos. Cada modulo mide un numero entero de
+// pixeles en la pantalla que se esta dibujando (TV o GamePad) y empieza en un pixel entero: asi todos quedan del
+// mismo tamano y el celular lo lee sin problema.
+static void qr_dibujar(float x, float y, float lado)
+{
+   int n = sQr.lado;
+   if (n <= 0) {
+      return;
+   }
+   int total = n + 8;
+   float esc = gpu_escala();
+   int px = (int)(lado * esc / (float)total);
+   if (px < 1) {
+      px = 1;
+   }
+   float m = (float)px / esc; // un modulo, en unidades virtuales
+   float l = m * (float)total;
+   float dx = gpu_px_x(0.0f);
+   float ox = (floorf(gpu_px_x(x + (lado - l) * 0.5f)) - dx) / esc;
+   float oy = floorf(gpu_px_y(y + (lado - l) * 0.5f)) / esc;
+   gpu_rect(ox, oy, l, l, 0xFFFFFF, 1.0f);
+   for (int fy = 0; fy < n; fy++) {
+      int x0 = -1;
+      for (int fx = 0; fx <= n; fx++) {
+         int oscuro = fx < n && qrcodegen_getModule(sQr.qr, fx, fy);
+         if (oscuro && x0 < 0) {
+            x0 = fx;
+         } else if (!oscuro && x0 >= 0) {
+            // los modulos oscuros seguidos de una fila van en un solo rectangulo
+            gpu_rect(ox + (float)(4 + x0) * m, oy + (float)(4 + fy) * m, (float)(fx - x0) * m, m, 0x000000, 1.0f);
+            x0 = -1;
+         }
+      }
+   }
+}
+
+// ---------------------------------------------------------------- lista y busqueda
+
+// Para buscar: minusculas, sin acentos y sin espacios ni signos ("Spider-Man: Miles" -> "spidermanmiles").
+static void normalizar(const char *s, char *o, size_t n)
+{
+   // U+00C0..U+00FF (lo que en UTF-8 empieza con C3) a la letra sin acento; '*' = no es letra
+   static const char LATIN1[] = "aaaaaaaceeeeiiiidnooooo*ouuuuyts"
+                                "aaaaaaaceeeeiiiidnooooo*ouuuuyty";
+   const unsigned char *p = (const unsigned char *)s;
+   size_t k = 0;
+   while (*p && k + 1 < n) {
+      unsigned c = *p++;
+      if (c < 0x80) {
+         c = (c >= 'A' && c <= 'Z') ? c + 32 : c;
+         if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+            o[k++] = (char)c;
+         }
+      } else if (c == 0xC3 && (*p & 0xC0) == 0x80) {
+         char b = LATIN1[*p++ & 0x3F];
+         if (b != '*') {
+            o[k++] = b;
+         }
+      } else if (c == 0xC2 || c == 0xE2) {
+         // signos (U+0080..U+00BF) y puntuacion / simbolos como ™ o el guion largo: se saltan
+         while ((*p & 0xC0) == 0x80) {
+            p++;
+         }
+      } else {
+         // otros alfabetos: tal cual
+         o[k++] = (char)c;
+         while ((*p & 0xC0) == 0x80 && k + 1 < n) {
+            o[k++] = (char)*p++;
+         }
+      }
+   }
+   o[k] = 0;
+}
+
+static void ajustar_fila(void)
+{
+   int f = sUi.sel / COLUMNAS;
+   if (f < sUi.fila) {
+      sUi.fila = f;
+   }
+   if (f >= sUi.fila + FILAS) {
+      sUi.fila = f - FILAS + 1;
+   }
+   if (sUi.fila < 0) {
+      sUi.fila = 0;
+   }
+}
+
+// La clave de un juego: el numero de su primera tienda (es tambien el nombre de su caratula en la SD).
+static const char *clave_juego(const GfnJuego *j)
+{
+   return j->var[0].id;
+}
+
+// Rehace vis[] con la busqueda; el juego que estaba elegido sigue elegido si todavia aparece.
+static void filtrar(void)
+{
+   char antes[16] = "";
+   if (sUi.sel >= 0 && sUi.sel < sUi.numVis && sUi.vis[sUi.sel] < sInfo.numJuegos) {
+      snprintf(antes, sizeof(antes), "%s", clave_juego(&sInfo.juegos[sUi.vis[sUi.sel]]));
+   }
+   char q[96];
+   normalizar(sUi.busqueda, q, sizeof(q));
+   sUi.numVis = 0;
+   sUi.sel = 0;
+   for (int i = 0; i < sInfo.numJuegos; i++) {
+      if (!q[0] || strstr(sUi.normas[i], q)) {
+         if (antes[0] && strcmp(clave_juego(&sInfo.juegos[i]), antes) == 0) {
+            sUi.sel = sUi.numVis;
+         }
+         sUi.vis[sUi.numVis++] = i;
+      }
+   }
+   sUi.fila = 0;
+   ajustar_fila();
+}
+
+// La lista de juegos cambio (se cargo o se volvio a cargar).
+static void lista_nueva(void)
+{
+   for (int i = 0; i < sInfo.numJuegos; i++) {
+      normalizar(sInfo.juegos[i].nombre, sUi.normas[i], sizeof(sUi.normas[i]));
+      sUi.cortos[i][0] = 0;
+   }
+   filtrar();
+}
+
+static void mover(int d)
+{
+   if (sUi.numVis <= 0) {
+      return;
+   }
+   int n = sUi.sel + d;
+   if (d == 1 || d == -1) {
+      n = (n + sUi.numVis) % sUi.numVis; // a los lados da la vuelta
+   } else if (n < 0) {
+      n = sUi.sel; // arriba en la primera fila: se queda
+   } else if (n >= sUi.numVis) {
+      // abajo en la ultima fila incompleta: al ultimo juego
+      n = (sUi.sel / COLUMNAS == (sUi.numVis - 1) / COLUMNAS) ? sUi.sel : sUi.numVis - 1;
+   }
+   sUi.sel = n;
+   ajustar_fila();
+}
+
+// Corta s para que quepa en 'ancho' (con "..." al final).
+static void recortar(char *o, size_t n, const char *s, float tam, float ancho)
+{
+   snprintf(o, n, "%s", s);
+   if (texto_ancho(tam, o) <= ancho) {
+      return;
+   }
+   size_t l = strlen(o);
+   while (l > 0) {
+      do {
+         l--;
+      } while (l > 0 && ((unsigned char)o[l] & 0xC0) == 0x80); // un caracter UTF-8 entero
+      if (l + 4 > n) {
+         continue;
+      }
+      while (l > 0 && o[l - 1] == ' ') {
+         l--;
+      }
+      memcpy(o + l, "...", 4);
+      if (texto_ancho(tam, o) <= ancho) {
+         return;
+      }
+   }
+}
+
+// ---- teclado
+
+enum
+{
+   TK_LETRA,
+   TK_ESPACIO,
+   TK_BORRAR,
+   TK_LISTO
+};
+
+typedef struct
+{
+   const char *letra; // lo que escribe (TK_LETRA)
+   int accion;
+   int col, ancho;    // en columnas de tecla
+} Tecla;
+
+static const Tecla TECLAS0[] = {{"1", 0, 0, 1}, {"2", 0, 1, 1}, {"3", 0, 2, 1}, {"4", 0, 3, 1}, {"5", 0, 4, 1},
+                                {"6", 0, 5, 1}, {"7", 0, 6, 1}, {"8", 0, 7, 1}, {"9", 0, 8, 1}, {"0", 0, 9, 1}};
+static const Tecla TECLAS1[] = {{"Q", 0, 0, 1}, {"W", 0, 1, 1}, {"E", 0, 2, 1}, {"R", 0, 3, 1}, {"T", 0, 4, 1},
+                                {"Y", 0, 5, 1}, {"U", 0, 6, 1}, {"I", 0, 7, 1}, {"O", 0, 8, 1}, {"P", 0, 9, 1}};
+static const Tecla TECLAS2[] = {{"A", 0, 0, 1}, {"S", 0, 1, 1}, {"D", 0, 2, 1}, {"F", 0, 3, 1}, {"G", 0, 4, 1},
+                                {"H", 0, 5, 1}, {"J", 0, 6, 1}, {"K", 0, 7, 1}, {"L", 0, 8, 1}, {"Ñ", 0, 9, 1}};
+static const Tecla TECLAS3[] = {{"Z", 0, 0, 1}, {"X", 0, 1, 1}, {"C", 0, 2, 1}, {"V", 0, 3, 1},
+                                {"B", 0, 4, 1}, {"N", 0, 5, 1}, {"M", 0, 6, 1}, {NULL, TK_BORRAR, 7, 3}};
+static const Tecla TECLAS4[] = {{NULL, TK_ESPACIO, 0, 6}, {NULL, TK_LISTO, 6, 4}};
+static const struct
+{
+   const Tecla *t;
+   int n;
+} FILAS_TECLADO[] = {{TECLAS0, 10}, {TECLAS1, 10}, {TECLAS2, 10}, {TECLAS3, 8}, {TECLAS4, 2}};
+#define NUM_FILAS_TECLADO 5
+
+static const Tecla *tecla_en(int fila, int col)
+{
+   for (int i = 0; i < FILAS_TECLADO[fila].n; i++) {
+      const Tecla *t = &FILAS_TECLADO[fila].t[i];
+      if (col >= t->col && col < t->col + t->ancho) {
+         return t;
+      }
+   }
+   return &FILAS_TECLADO[fila].t[0];
+}
+
+static void tecla_rect(int fila, const Tecla *t, float *x, float *y, float *w, float *h)
+{
+   *x = TECLADO_X + (float)t->col * (TECLA_W + TECLA_AIRE);
+   *y = TECLADO_Y + (float)fila * (TECLA_H + TECLA_AIRE);
+   *w = (float)t->ancho * TECLA_W + (float)(t->ancho - 1) * TECLA_AIRE;
+   *h = TECLA_H;
+}
+
+static const char *tecla_texto(const Tecla *t)
+{
+   switch (t->accion) {
+   case TK_ESPACIO:
+      return T("Espacio");
+   case TK_BORRAR:
+      return T("Borrar");
+   case TK_LISTO:
+      return T("Listo");
+   default:
+      return t->letra;
+   }
+}
+
+static void borrar_letra(void)
+{
+   size_t l = strlen(sUi.busqueda);
+   if (!l) {
+      return;
+   }
+   do {
+      l--;
+   } while (l > 0 && ((unsigned char)sUi.busqueda[l] & 0xC0) == 0x80);
+   sUi.busqueda[l] = 0;
+   filtrar();
+}
+
+static void pulsar_tecla(const Tecla *t)
+{
+   size_t l = strlen(sUi.busqueda);
+   switch (t->accion) {
+   case TK_LETRA:
+      if (l + strlen(t->letra) < sizeof(sUi.busqueda)) {
+         strcat(sUi.busqueda, t->letra);
+         filtrar();
+      }
+      break;
+   case TK_ESPACIO:
+      if (l && sUi.busqueda[l - 1] != ' ' && l + 1 < sizeof(sUi.busqueda)) {
+         strcat(sUi.busqueda, " ");
+      }
+      break;
+   case TK_BORRAR:
+      borrar_letra();
+      break;
+   case TK_LISTO:
+      sUi.teclado = 0;
+      break;
+   }
+}
+
+// ---------------------------------------------------------------- dibujo
+
+static void puntos(float cx, float y)
+{
+   int activo = (int)(sUi.cuadro / 15) % 3;
+   for (int i = 0; i < 3; i++) {
+      gpu_rect(cx - 40.0f + (float)i * 32.0f, y, 16.0f, 16.0f, ACENTO, i == activo ? 1.0f : 0.25f);
+   }
+}
+
+static void encabezado(void)
+{
+   gpu_rect(0, 0, GPU_ANCHO, 88, PANEL, 1.0f);
+   gpu_rect(0, 88, GPU_ANCHO, 3, ACENTO, 1.0f);
+   float w = texto(48, 16, 46, ACENTO, "UForce");
+   texto(48 + w + 18, 32, 24, GRIS, T("GeForce NOW en tu Wii U"));
+   if (sInfo.cuenta[0]) {
+      texto_derecha(1232, 16, 26, BLANCO, sInfo.cuenta);
+   }
+   if (sInfo.servidor[0]) {
+      char r[96];
+      snprintf(r, sizeof(r), T("Servidor: %s"), sInfo.servidor);
+      texto_derecha(1232, 52, 18, GRIS, r);
+   }
+}
+
+static void pie(const char *ayuda)
+{
+   gpu_rect(0, 664, GPU_ANCHO, 56, PANEL, 1.0f);
+   if (ayuda) {
+      texto(48, 676, 24, GRIS, ayuda);
+   }
+   texto_derecha(1232, 676, 24, GRIS, T("HOME: salir"));
+}
+
+static void pantalla_trabajando(void)
+{
+   texto_centrado(640, 290, 34, BLANCO, sInfo.paso);
+   puntos(640, 370);
+}
+
+// El codigo, letra por letra con aire entre ellas, en una caja centrada en cx. Lo achica si no cabe en 'maximo'.
+static void codigo_grande(float cx, float y, float maximo)
+{
+   float tam = 88.0f, aire = 20.0f, total = 0.0f;
+   int n = (int)strlen(sInfo.codigo);
+   char letra[2] = {0, 0};
+   for (int intento = 0; intento < 4; intento++) {
+      total = 0.0f;
+      for (int i = 0; i < n; i++) {
+         letra[0] = sInfo.codigo[i];
+         total += texto_ancho(tam, letra) + (i ? aire : 0.0f);
+      }
+      if (total + 88.0f <= maximo) {
+         break;
+      }
+      tam *= 0.8f;
+      aire *= 0.8f;
+   }
+   float alto = texto_alto_linea(tam) + 24.0f;
+   gpu_rect(cx - total * 0.5f - 44, y, total + 88, alto, PANEL2, 1.0f);
+   gpu_rect(cx - total * 0.5f - 44, y + alto - 4, total + 88, 4, ACENTO, 1.0f);
+   float x = cx - total * 0.5f;
+   for (int i = 0; i < n; i++) {
+      letra[0] = sInfo.codigo[i];
+      x += texto(x, y + 12, tam, BLANCO, letra) + aire;
+   }
+}
+
+// Texto centrado que se achica hasta caber en 'ancho'.
+static void centrado_que_quepa(float cx, float y, float tam, float ancho, uint32_t color, const char *s)
+{
+   while (tam > 18.0f && texto_ancho(tam, s) > ancho) {
+      tam -= 2.0f;
+   }
+   texto_centrado(cx, y, tam, color, s);
+}
+
+static void pantalla_codigo(void)
+{
+   char qr[400];
+   if (sInfo.enlace[0]) {
+      snprintf(qr, sizeof(qr), "%s", sInfo.enlace);
+   } else {
+      snprintf(qr, sizeof(qr), "https://%s", sInfo.pagina);
+   }
+   qr_preparar(qr);
+
+   texto_centrado(640, 112, 34, BLANCO, T("Inicia sesión con tu cuenta de NVIDIA"));
+   // a la izquierda la pagina y el codigo; a la derecha el QR
+   float cx = sQr.lado ? 450.0f : 640.0f;
+   float ancho = sQr.lado ? 780.0f : 1180.0f;
+   centrado_que_quepa(cx, 190, 24, ancho, GRIS, T("1. En tu celular o computadora abre esta página:"));
+   centrado_que_quepa(cx, 228, 44, ancho, ACENTO, sInfo.pagina);
+   centrado_que_quepa(cx, 314, 24, ancho, GRIS, T("2. Escribe este código:"));
+   codigo_grande(cx, 356, ancho);
+   if (sQr.lado) {
+      qr_dibujar(900, 170, 300);
+      texto_parrafo(890, 482, 320, 20, CLARO,
+                    T(sInfo.enlace[0] ? "O escanea este código con tu celular: abre la página con el código ya "
+                                        "puesto."
+                                      : "O escanea este código con tu celular para abrir la página."));
+   }
+
+   char linea[160];
+   uint64_t ahora = gfn_ahora_ms();
+   uint32_t quedan = sInfo.venceMs > ahora ? (uint32_t)((sInfo.venceMs - ahora) / 1000) : 0;
+   snprintf(linea, sizeof(linea), T("Esperando a que inicies sesión. El código vence en %u:%02u."), quedan / 60,
+            quedan % 60);
+   texto_centrado(640, 568, 24, GRIS, linea);
+   puntos(640, 620);
+}
+
+// Una caratula (o, mientras llega, un cuadro con el nombre).
+static void caratula_en(int juego, float x, float y, float w, float h, int elegida, int oscura, int nombreDentro)
+{
+   const GfnJuego *j = &sInfo.juegos[juego];
+   if (elegida) {
+      gpu_rect(x - 5, y - 5, w + 10, h + 10, ACENTO, 1.0f);
+   }
+   GpuImagen *im = caratula(clave_juego(j), j->imagen);
+   if (im) {
+      gpu_imagen_dibujar(im, x, y, w, h);
+      if (oscura) {
+         gpu_rect(x, y, w, h, 0x000000, 0.25f); // las demas un poco mas oscuras
+      }
+   } else {
+      gpu_rect(x, y, w, h, PANEL2, 1.0f);
+      if (nombreDentro) {
+         texto_parrafo(x + 10, y + 12, w - 20, 18, elegida ? BLANCO : CLARO, j->nombre);
+      }
+   }
+}
+
+static void pantalla_catalogo(void)
+{
+   char t[200];
+   if (sInfo.numJuegos == 0) {
+      snprintf(t, sizeof(t), T("Tu biblioteca (%d)"), 0);
+      texto(48, 110, 32, BLANCO, t);
+      texto_parrafo(48, 180, 1184, 28, GRIS,
+                    T("Tu biblioteca de GeForce NOW está vacía. Agrega juegos en play.geforcenow.com o en la app de "
+                      "GeForce NOW (o conecta tus tiendas, como Steam) y luego elige «Actualizar la lista de "
+                      "juegos» en Opciones (+)."));
+      return;
+   }
+   // arriba: el juego elegido, su tienda y donde va (o lo que se busco)
+   if (sUi.busqueda[0]) {
+      snprintf(t, sizeof(t), T("Resultados para «%s» (%d)"), sUi.busqueda, sUi.numVis);
+   } else {
+      snprintf(t, sizeof(t), T("%d de %d"), sUi.sel + 1, sUi.numVis);
+   }
+   float wDer = texto_derecha(1232, 108, 22, GRIS, t);
+   if (sUi.numVis == 0) {
+      snprintf(t, sizeof(t), T("Ningún juego coincide con «%s»"), sUi.busqueda);
+      texto_centrado(640, 300, 28, GRIS, t);
+      return;
+   }
+   const GfnJuego *elegido = &sInfo.juegos[sUi.vis[sUi.sel]];
+   const char *tienda = gfn_nombre_tienda(elegido->var[elegido->elegida].tienda);
+   float wTienda = texto_derecha(1232 - wDer - 28, 108, 22, ACENTO, tienda);
+   char nombre[128];
+   recortar(nombre, sizeof(nombre), elegido->nombre, 30, 1184 - wDer - wTienda - 60);
+   texto(48, 100, 30, BLANCO, nombre);
+
+   for (int f = 0; f < FILAS; f++) {
+      for (int c = 0; c < COLUMNAS; c++) {
+         int pos = (sUi.fila + f) * COLUMNAS + c;
+         if (pos >= sUi.numVis) {
+            break;
+         }
+         int i = sUi.vis[pos];
+         float x = REJILLA_X + (float)c * PASO_X, y = REJILLA_Y + (float)f * PASO_Y;
+         int elegida = pos == sUi.sel;
+         caratula_en(i, x, y, CAR_W, CAR_H, elegida, !elegida, 1);
+         if (!sUi.cortos[i][0]) {
+            recortar(sUi.cortos[i], sizeof(sUi.cortos[i]), sInfo.juegos[i].nombre, 17, CAR_W);
+         }
+         texto(x, y + CAR_H + 7, 17, elegida ? BLANCO : GRIS, sUi.cortos[i]);
+      }
+   }
+   // hay mas arriba / abajo
+   int filasTotal = (sUi.numVis + COLUMNAS - 1) / COLUMNAS;
+   if (sUi.fila > 0) {
+      gpu_rect(620, REJILLA_Y - 12, 40, 4, GRIS, 0.8f);
+   }
+   if (sUi.fila + FILAS < filasTotal) {
+      gpu_rect(620, 650, 40, 4, GRIS, 0.8f);
+   }
+}
+
+static void pantalla_ficha(void)
+{
+   const GfnJuego *j = &sInfo.juegos[sUi.vis[sUi.sel]];
+   gpu_rect(0, 91, GPU_ANCHO, 573, 0x000000, 0.7f);
+   gpu_rect(FICHA_X, FICHA_Y, FICHA_W, FICHA_H, PANEL, 1.0f);
+   gpu_rect(FICHA_X, FICHA_Y, FICHA_W, 4, ACENTO, 1.0f);
+   caratula_en(sUi.vis[sUi.sel], FICHA_X + 30, FICHA_Y + 30, 200, 300, 0, 0, 1);
+
+   float y = FICHA_Y + 28;
+   y += texto_parrafo(FICHA_TEXTO, y, 610, 32, BLANCO, j->nombre) + 18;
+   texto(FICHA_TEXTO, y, 22, GRIS, T("En tu biblioteca desde:"));
+   y += 36;
+   sUi.fichaTiendasY = y;
+   for (int k = 0; k < j->numVariantes; k++) {
+      const GfnVariante *v = &j->var[k];
+      int elegida = k == sUi.fichaVar;
+      if (elegida) {
+         gpu_rect(FICHA_TEXTO - 10, y, 620, TIENDA_ALTO - 6, PANEL2, 1.0f);
+         gpu_rect(FICHA_TEXTO - 10, y, 5, TIENDA_ALTO - 6, ACENTO, 1.0f);
+      }
+      texto(FICHA_TEXTO + 8, y + 6, 24, elegida ? BLANCO : CLARO, gfn_nombre_tienda(v->tienda));
+      char d[64];
+      snprintf(d, sizeof(d), v->jugado ? T("ya jugado · ID %s") : T("ID %s"), v->id);
+      texto_derecha(FICHA_TEXTO + 600, y + 9, 20, GRIS, d);
+      y += TIENDA_ALTO;
+   }
+   texto_parrafo(FICHA_X + 30, FICHA_Y + FICHA_H - 110, FICHA_W - 60, 22, AMARILLO,
+                 T("Jugar llega en la fase 2 de UForce. Por ahora la app inicia sesión y muestra tu biblioteca."));
+}
+
+static void pantalla_teclado(void)
+{
+   // la caja de la busqueda
+   gpu_rect(TECLADO_X, 100, 832, 54, PANEL2, 1.0f);
+   gpu_rect(TECLADO_X, 150, 832, 4, ACENTO, 1.0f);
+   char t[96];
+   if (sUi.numVis == 1) {
+      snprintf(t, sizeof(t), "%s", T("1 juego"));
+   } else {
+      snprintf(t, sizeof(t), T("%d juegos"), sUi.numVis);
+   }
+   texto_derecha(TECLADO_X + 816, 114, 22, GRIS, t);
+   if (sUi.busqueda[0]) {
+      float w = texto(TECLADO_X + 16, 108, 30, BLANCO, sUi.busqueda);
+      if ((sUi.cuadro / 30) % 2 == 0) {
+         gpu_rect(TECLADO_X + 20 + w, 110, 3, 34, ACENTO, 1.0f); // cursor
+      }
+   } else {
+      texto(TECLADO_X + 16, 110, 26, GRIS, T("Escribe parte del nombre"));
+   }
+
+   // los primeros que coinciden
+   if (sUi.numVis == 0) {
+      snprintf(t, sizeof(t), T("Ningún juego coincide con «%s»"), sUi.busqueda);
+      texto_centrado(640, 236, 26, GRIS, t);
+   } else {
+      for (int k = 0; k < 8 && k < sUi.numVis; k++) {
+         caratula_en(sUi.vis[k], 214.0f + (float)k * 108.0f, 174, 96, 144, 0, 0, 0);
+      }
+   }
+
+   // el teclado
+   gpu_rect(0, 360, GPU_ANCHO, 304, PANEL, 1.0f);
+   for (int f = 0; f < NUM_FILAS_TECLADO; f++) {
+      for (int i = 0; i < FILAS_TECLADO[f].n; i++) {
+         const Tecla *k = &FILAS_TECLADO[f].t[i];
+         float x, y, w, h;
+         tecla_rect(f, k, &x, &y, &w, &h);
+         int elegida = f == sUi.tfila && k == tecla_en(sUi.tfila, sUi.tcol);
+         gpu_rect(x, y, w, h, elegida ? ACENTO : PANEL2, 1.0f);
+         float tam = k->accion == TK_LETRA ? 28.0f : 22.0f;
+         texto_centrado(x + w * 0.5f, y + (h - texto_alto_linea(tam)) * 0.5f, tam, BLANCO, tecla_texto(k));
+      }
+   }
+}
+
+static void pantalla_opciones(void)
+{
+   gpu_rect(0, 91, GPU_ANCHO, 573, 0x000000, 0.6f);
+   gpu_rect(290, 160, 700, 330, PANEL, 1.0f);
+   gpu_rect(290, 160, 700, 4, ACENTO, 1.0f);
+   texto(320, 182, 34, BLANCO, T("Opciones"));
+   texto_derecha(966, 194, 22, GRIS, "UForce " VERSION);
+   for (int i = 0; i < NUM_OPCIONES; i++) {
+      float y = OPC_Y + (float)i * OPC_PASO;
+      int elegida = i == sUi.opcion;
+      if (elegida) {
+         gpu_rect(310, y, 660, OPC_ALTO, PANEL2, 1.0f);
+         gpu_rect(310, y, 6, OPC_ALTO, ACENTO, 1.0f);
+      }
+      uint32_t color = elegida ? BLANCO : CLARO;
+      switch (i) {
+      case OPC_IDIOMA: {
+         texto(336, y + 12, 26, color, T("Idioma"));
+         char l[64];
+         snprintf(l, sizeof(l), "<   %s   >", idioma_nombre(idioma_actual()));
+         texto_derecha(950, y + 12, 26, elegida ? ACENTO : GRIS, l);
+         break;
+      }
+      case OPC_ACTUALIZAR:
+         texto(336, y + 12, 26, color, T("Actualizar la lista de juegos"));
+         break;
+      case OPC_CERRAR:
+         texto(336, y + 12, 26, gfn_ahora_ms() < sUi.cerrarHasta ? ROJO : color, T("Cerrar sesión"));
+         break;
+      }
+   }
+}
+
+static void pantalla_error(void)
+{
+   texto_centrado(640, 160, 38, ROJO, sInfo.error);
+   texto_parrafo(140, 240, 1000, 26, GRIS, sInfo.detalle);
+   texto_centrado(640, 560, 28, BLANCO, T("Presiona A para intentar de nuevo"));
+}
+
+static void dibujar(void)
+{
+   encabezado();
+   switch (sInfo.estado) {
+   case GFN_TRABAJANDO:
+      pantalla_trabajando();
+      pie(NULL);
+      break;
+   case GFN_CODIGO:
+      pantalla_codigo();
+      pie(NULL);
+      break;
+   case GFN_LISTO:
+      if (sUi.teclado) {
+         pantalla_teclado();
+         pie(T("A: escribir     B: borrar     +: listo"));
+      } else {
+         pantalla_catalogo();
+         if (sUi.opciones) {
+            pantalla_opciones();
+            pie(T("A: elegir     B: volver"));
+         } else if (sUi.ficha) {
+            pantalla_ficha();
+            const GfnJuego *j = &sInfo.juegos[sUi.vis[sUi.sel]];
+            pie(j->numVariantes > 1 ? T("A: jugar     Arriba/Abajo: tienda     B: volver")
+                                    : T("A: jugar     B: volver"));
+         } else {
+            pie(sUi.busqueda[0] ? T("A: ver     Y: buscar     B: quitar la búsqueda     +: opciones")
+                                : T("A: ver     Y: buscar     +: opciones"));
+         }
+      }
+      break;
+   case GFN_ERROR:
+      pantalla_error();
+      if (sUi.opciones) {
+         pantalla_opciones();
+         pie(T("A: elegir     B: volver"));
+      } else {
+         pie(T("A: reintentar     X: cerrar sesión     +: opciones"));
+      }
+      break;
+   }
+   if (gfn_ahora_ms() < sUi.avisoHasta) {
+      gpu_rect(140, 594, 1000, 54, 0x000000, 0.85f);
+      texto_centrado(640, 605, 26, AMARILLO, sUi.aviso);
+   }
+}
+
+// ---------------------------------------------------------------- controles Pro
+
+// Los controles Pro de Wii U (hasta 4) hacen lo mismo que el GamePad: sus botones se juntan con los del GamePad
+// (tienen los mismos nombres y lugares). La pantalla tactil es solo del GamePad.
+#define MANDOS_PRO 4
+
+static struct
+{
+   int conectado;
+   uint32_t hold;      // botones (WPAD_PRO_*)
+   KPADVec2D izq, der; // palancas, de -1 a 1
+} sPro[MANDOS_PRO];
+
+static const struct
+{
+   uint32_t pro, vpad;
+} PRO_A_VPAD[] = {
+   {WPAD_PRO_BUTTON_A, VPAD_BUTTON_A},         {WPAD_PRO_BUTTON_B, VPAD_BUTTON_B},
+   {WPAD_PRO_BUTTON_X, VPAD_BUTTON_X},         {WPAD_PRO_BUTTON_Y, VPAD_BUTTON_Y},
+   {WPAD_PRO_BUTTON_UP, VPAD_BUTTON_UP},       {WPAD_PRO_BUTTON_DOWN, VPAD_BUTTON_DOWN},
+   {WPAD_PRO_BUTTON_LEFT, VPAD_BUTTON_LEFT},   {WPAD_PRO_BUTTON_RIGHT, VPAD_BUTTON_RIGHT},
+   {WPAD_PRO_TRIGGER_L, VPAD_BUTTON_L},        {WPAD_PRO_TRIGGER_R, VPAD_BUTTON_R},
+   {WPAD_PRO_TRIGGER_ZL, VPAD_BUTTON_ZL},      {WPAD_PRO_TRIGGER_ZR, VPAD_BUTTON_ZR},
+   {WPAD_PRO_BUTTON_PLUS, VPAD_BUTTON_PLUS},   {WPAD_PRO_BUTTON_MINUS, VPAD_BUTTON_MINUS},
+   {WPAD_PRO_BUTTON_STICK_L, VPAD_BUTTON_STICK_L}, {WPAD_PRO_BUTTON_STICK_R, VPAD_BUTTON_STICK_R},
+};
+
+static void mandos_pro_leer(void)
+{
+   for (int c = 0; c < MANDOS_PRO; c++) {
+      WPADExtensionType tipo = 0;
+      WPADError e = WPADProbe((WPADChan)c, &tipo);
+      if (e == WPAD_ERROR_NOT_READY) {
+         continue; // ocupado: se queda lo de antes
+      }
+      if (e != WPAD_ERROR_NONE || tipo != WPAD_EXT_PRO_CONTROLLER) {
+         if (sPro[c].conectado) {
+            WHBLogPrintf("control Pro %d desconectado", c + 1);
+         }
+         memset(&sPro[c], 0, sizeof(sPro[c]));
+         continue;
+      }
+      if (!sPro[c].conectado) {
+         WHBLogPrintf("control Pro %d conectado", c + 1);
+         sPro[c].conectado = 1;
+      }
+      KPADStatus k;
+      KPADError err = KPAD_ERROR_OK;
+      if (KPADReadEx((KPADChan)c, &k, 1, &err) > 0 && err == KPAD_ERROR_OK
+          && k.extensionType == WPAD_EXT_PRO_CONTROLLER) {
+         sPro[c].hold = k.pro.hold;
+         sPro[c].izq = k.pro.leftStick;
+         sPro[c].der = k.pro.rightStick;
+      } // sin muestra nueva: se queda lo de antes
+   }
+}
+
+// Junta los controles Pro con lo que se leyo del GamePad, como si fueran un solo control.
+static void juntar_pro(VPADStatus *st)
+{
+   static uint32_t antes; // botones de los controles Pro en el cuadro anterior (con los nombres del GamePad)
+   uint32_t hold = 0;
+   for (int c = 0; c < MANDOS_PRO; c++) {
+      if (!sPro[c].conectado) {
+         continue;
+      }
+      for (unsigned i = 0; i < sizeof(PRO_A_VPAD) / sizeof(PRO_A_VPAD[0]); i++) {
+         if (sPro[c].hold & PRO_A_VPAD[i].pro) {
+            hold |= PRO_A_VPAD[i].vpad;
+         }
+      }
+      // la palanca izquierda tambien mueve por los menus, como la del GamePad
+      const KPADVec2D *iz = &sPro[c].izq;
+      if (iz->y > 0.5f) {
+         hold |= VPAD_STICK_L_EMULATION_UP;
+      } else if (iz->y < -0.5f) {
+         hold |= VPAD_STICK_L_EMULATION_DOWN;
+      }
+      if (iz->x < -0.5f) {
+         hold |= VPAD_STICK_L_EMULATION_LEFT;
+      } else if (iz->x > 0.5f) {
+         hold |= VPAD_STICK_L_EMULATION_RIGHT;
+      }
+   }
+   st->hold |= hold;
+   st->trigger |= hold & ~antes;
+   st->release |= antes & ~hold;
+   antes = hold;
+}
+
+// ---------------------------------------------------------------- botones
+
+enum
+{
+   DIR_ARRIBA = 1,
+   DIR_ABAJO = 2,
+   DIR_IZQ = 4,
+   DIR_DER = 8
+};
+
+// Cruz o palanca izquierda, con repeticion si se mantiene (400 ms y luego cada 90 ms).
+static int direcciones(const VPADStatus *st, uint64_t ahora)
+{
+   static const uint32_t MASCARAS[4] = {
+      VPAD_BUTTON_UP | VPAD_STICK_L_EMULATION_UP, VPAD_BUTTON_DOWN | VPAD_STICK_L_EMULATION_DOWN,
+      VPAD_BUTTON_LEFT | VPAD_STICK_L_EMULATION_LEFT, VPAD_BUTTON_RIGHT | VPAD_STICK_L_EMULATION_RIGHT};
+   static uint64_t desde, ultima;
+   int d = 0, sostenida = 0;
+   for (int i = 0; i < 4; i++) {
+      if (st->trigger & MASCARAS[i]) {
+         d |= 1 << i;
+      }
+      if (st->hold & MASCARAS[i]) {
+         sostenida |= 1 << i;
+      }
+   }
+   if (d) {
+      desde = ultima = ahora;
+   } else if (sostenida && ahora - desde > 400 && ahora - ultima > 90) {
+      ultima = ahora;
+      d = sostenida;
+   }
+   return d;
+}
+
+// Donde se toco la pantalla del GamePad (en coordenadas de 1280x720), solo al empezar a tocar. 1 si se toco.
+static int toque(const VPADStatus *st, float *x, float *y)
+{
+   int toca = st->tpNormal.touched != 0;
+   int nuevo = toca && !sUi.tocando;
+   sUi.tocando = toca;
+   if (!nuevo) {
+      return 0;
+   }
+   VPADTouchData p;
+   VPADGetTPCalibratedPointEx(VPAD_CHAN_0, VPAD_TP_1280X720, &p, &st->tpNormal);
+   if (p.validity != VPAD_VALID) {
+      return 0;
+   }
+   *x = (float)p.x;
+   *y = (float)p.y;
+   return 1;
+}
+
+static void abrir_ficha(int pos)
+{
+   if (pos < 0 || pos >= sUi.numVis) {
+      return;
+   }
+   const GfnJuego *j = &sInfo.juegos[sUi.vis[pos]];
+   sUi.sel = pos;
+   sUi.ficha = 1;
+   sUi.fichaVar = j->elegida;
+   WHBLogPrintf("ficha: %s (%d tiendas; %s %s)", j->nombre, j->numVariantes, j->var[j->elegida].tienda,
+                j->var[j->elegida].id);
+}
+
+static void jugar(void)
+{
+   const GfnJuego *j = &sInfo.juegos[sUi.vis[sUi.sel]];
+   const GfnVariante *v = &j->var[sUi.fichaVar];
+   WHBLogPrintf("A en %s: %s, appId %s (jugar llega en la fase 2)", j->nombre, v->tienda, v->id);
+   avisar(T("Jugar todavía no está disponible: llega en la fase 2 de UForce."), 3500);
+}
+
+static void cambiar_idioma(int d)
+{
+   int i = (idioma_actual() + d + NUM_IDIOMAS) % NUM_IDIOMAS;
+   idioma_poner(i);
+   ajustes_poner_idioma(i);
+   WHBLogPrintf("idioma: %s", idioma_clave(i));
+}
+
+static void abrir_opciones(int opcion)
+{
+   sUi.opciones = 1;
+   sUi.opcion = opcion;
+   sUi.cerrarHasta = 0;
+}
+
+static void cerrar_opciones(void)
+{
+   sUi.opciones = 0;
+   sUi.cerrarHasta = 0;
+}
+
+static void cerrar_sesion(void)
+{
+   sUi.avisoHasta = 0;
+   sUi.sel = sUi.fila = 0;
+   sUi.busqueda[0] = 0;
+   sUi.numVis = 0;
+   gfn_cerrar_sesion();
+}
+
+static void elegir_opcion(uint64_t ahora)
+{
+   switch (sUi.opcion) {
+   case OPC_IDIOMA:
+      cambiar_idioma(1);
+      break;
+   case OPC_ACTUALIZAR:
+      cerrar_opciones();
+      gfn_conectar();
+      break;
+   case OPC_CERRAR:
+      if (ahora < sUi.cerrarHasta) {
+         cerrar_opciones();
+         cerrar_sesion();
+      } else {
+         sUi.cerrarHasta = ahora + 3000;
+         avisar(T("Presiona A otra vez para cerrar la sesión"), 3000);
+      }
+      break;
+   }
+}
+
+static void botones_opciones(const VPADStatus *st, int d, uint64_t ahora, int tocado, float tx, float ty)
+{
+   if (d & DIR_ARRIBA) {
+      sUi.opcion = (sUi.opcion + NUM_OPCIONES - 1) % NUM_OPCIONES;
+   }
+   if (d & DIR_ABAJO) {
+      sUi.opcion = (sUi.opcion + 1) % NUM_OPCIONES;
+   }
+   if (sUi.opcion == OPC_IDIOMA && (d & (DIR_IZQ | DIR_DER))) {
+      cambiar_idioma((d & DIR_IZQ) ? -1 : 1);
+   }
+   if (tocado) {
+      for (int i = 0; i < NUM_OPCIONES; i++) {
+         float y = OPC_Y + (float)i * OPC_PASO;
+         if (tx >= 310 && tx < 970 && ty >= y && ty < y + OPC_ALTO) {
+            sUi.opcion = i;
+            elegir_opcion(ahora);
+            return;
+         }
+      }
+   }
+   if (st->trigger & VPAD_BUTTON_A) {
+      elegir_opcion(ahora);
+   } else if (st->trigger & (VPAD_BUTTON_B | VPAD_BUTTON_PLUS)) {
+      cerrar_opciones();
+   }
+}
+
+static void botones_ficha(const VPADStatus *st, int d, int tocado, float tx, float ty)
+{
+   const GfnJuego *j = &sInfo.juegos[sUi.vis[sUi.sel]];
+   if ((d & DIR_ARRIBA) && j->numVariantes > 1) {
+      sUi.fichaVar = (sUi.fichaVar + j->numVariantes - 1) % j->numVariantes;
+   }
+   if ((d & DIR_ABAJO) && j->numVariantes > 1) {
+      sUi.fichaVar = (sUi.fichaVar + 1) % j->numVariantes;
+   }
+   if (tocado) {
+      if (tx < FICHA_X || tx >= FICHA_X + FICHA_W || ty < FICHA_Y || ty >= FICHA_Y + FICHA_H) {
+         sUi.ficha = 0; // tocar fuera de la ficha la cierra
+         return;
+      }
+      for (int k = 0; k < j->numVariantes; k++) {
+         float y = sUi.fichaTiendasY + (float)k * TIENDA_ALTO;
+         if (tx >= FICHA_TEXTO - 10 && tx < FICHA_TEXTO + 610 && ty >= y && ty < y + TIENDA_ALTO) {
+            if (k == sUi.fichaVar) {
+               jugar();
+            } else {
+               sUi.fichaVar = k;
+            }
+            return;
+         }
+      }
+   }
+   if (st->trigger & VPAD_BUTTON_A) {
+      jugar();
+   } else if (st->trigger & (VPAD_BUTTON_B | VPAD_BUTTON_PLUS)) {
+      sUi.ficha = 0;
+   }
+}
+
+static void botones_teclado(const VPADStatus *st, int d, int tocado, float tx, float ty)
+{
+   if (d & (DIR_ARRIBA | DIR_ABAJO)) {
+      sUi.tfila = (sUi.tfila + ((d & DIR_ARRIBA) ? NUM_FILAS_TECLADO - 1 : 1)) % NUM_FILAS_TECLADO;
+   }
+   if (d & (DIR_IZQ | DIR_DER)) {
+      // de tecla en tecla (las anchas ocupan varias columnas), dando la vuelta
+      const Tecla *t = tecla_en(sUi.tfila, sUi.tcol);
+      sUi.tcol = (d & DIR_DER) ? t->col + t->ancho : t->col - 1;
+      sUi.tcol = (sUi.tcol + 10) % 10;
+      sUi.tcol = tecla_en(sUi.tfila, sUi.tcol)->col;
+   }
+   if (tocado) {
+      for (int f = 0; f < NUM_FILAS_TECLADO; f++) {
+         for (int i = 0; i < FILAS_TECLADO[f].n; i++) {
+            const Tecla *k = &FILAS_TECLADO[f].t[i];
+            float x, y, w, h;
+            tecla_rect(f, k, &x, &y, &w, &h);
+            if (tx >= x && tx < x + w && ty >= y && ty < y + h) {
+               sUi.tfila = f;
+               sUi.tcol = k->col;
+               pulsar_tecla(k);
+               return;
+            }
+         }
+      }
+   }
+   if (st->trigger & VPAD_BUTTON_A) {
+      pulsar_tecla(tecla_en(sUi.tfila, sUi.tcol));
+   } else if (st->trigger & VPAD_BUTTON_B) {
+      if (sUi.busqueda[0]) {
+         borrar_letra();
+      } else {
+         sUi.teclado = 0;
+      }
+   } else if (st->trigger & VPAD_BUTTON_PLUS) {
+      sUi.teclado = 0;
+   }
+   if (!sUi.teclado) {
+      // al cerrar: sin espacio al final y la lista desde el principio de los resultados
+      size_t l = strlen(sUi.busqueda);
+      while (l && sUi.busqueda[l - 1] == ' ') {
+         sUi.busqueda[--l] = 0;
+      }
+      filtrar();
+   }
+}
+
+static void botones_lista(const VPADStatus *st, int d, int tocado, float tx, float ty)
+{
+   if (d & DIR_IZQ) {
+      mover(-1);
+   } else if (d & DIR_DER) {
+      mover(1);
+   } else if (d & DIR_ARRIBA) {
+      mover(-COLUMNAS);
+   } else if (d & DIR_ABAJO) {
+      mover(COLUMNAS);
+   }
+   if (tocado) {
+      for (int f = 0; f < FILAS; f++) {
+         for (int c = 0; c < COLUMNAS; c++) {
+            int pos = (sUi.fila + f) * COLUMNAS + c;
+            float x = REJILLA_X + (float)c * PASO_X, y = REJILLA_Y + (float)f * PASO_Y;
+            if (pos < sUi.numVis && tx >= x && tx < x + CAR_W && ty >= y && ty < y + CAR_H + 30) {
+               if (pos == sUi.sel) {
+                  abrir_ficha(pos); // tocar la que ya estaba elegida abre su ficha
+               } else {
+                  sUi.sel = pos;
+               }
+               return;
+            }
+         }
+      }
+   }
+   if (st->trigger & VPAD_BUTTON_A) {
+      abrir_ficha(sUi.sel);
+   } else if (st->trigger & VPAD_BUTTON_Y) {
+      sUi.teclado = 1;
+      sUi.tfila = 1;
+      sUi.tcol = 0;
+   } else if ((st->trigger & VPAD_BUTTON_B) && sUi.busqueda[0]) {
+      sUi.busqueda[0] = 0;
+      filtrar();
+   } else if (st->trigger & VPAD_BUTTON_PLUS) {
+      abrir_opciones(OPC_IDIOMA);
+   }
+}
+
+static void botones(void)
+{
+   // Lo ultimo que llego del GamePad: si en este cuadro no hay muestra nueva se repite (sin pulsaciones nuevas), y
+   // si el GamePad no esta (apagado o lejos) queda en cero y se sigue con los controles Pro.
+   static VPADStatus gamepad;
+   VPADStatus st;
+   VPADReadError err = VPAD_READ_SUCCESS;
+   if (VPADRead(VPAD_CHAN_0, &st, 1, &err) > 0 && err == VPAD_READ_SUCCESS) {
+      gamepad = st;
+   } else {
+      if (err != VPAD_READ_NO_SAMPLES) {
+         memset(&gamepad, 0, sizeof(gamepad));
+      }
+      st = gamepad;
+      st.trigger = st.release = 0;
+   }
+   mandos_pro_leer();
+   juntar_pro(&st);
+   uint64_t ahora = gfn_ahora_ms();
+   float tx = 0, ty = 0;
+   int tocado = toque(&st, &tx, &ty);
+   int d = direcciones(&st, ahora);
+   switch (sInfo.estado) {
+   case GFN_LISTO:
+      if (sUi.opciones) {
+         botones_opciones(&st, d, ahora, tocado, tx, ty);
+      } else if (sUi.teclado) {
+         botones_teclado(&st, d, tocado, tx, ty);
+      } else if (sUi.ficha) {
+         botones_ficha(&st, d, tocado, tx, ty);
+      } else {
+         botones_lista(&st, d, tocado, tx, ty);
+      }
+      break;
+   case GFN_ERROR:
+      if (sUi.opciones) {
+         botones_opciones(&st, d, ahora, tocado, tx, ty);
+      } else if (st.trigger & VPAD_BUTTON_PLUS) {
+         abrir_opciones(OPC_IDIOMA);
+      } else if (st.trigger & VPAD_BUTTON_A) {
+         gfn_conectar();
+      } else if (st.trigger & VPAD_BUTTON_X) {
+         if (ahora < sUi.cerrarHasta) {
+            sUi.cerrarHasta = 0;
+            cerrar_sesion();
+         } else {
+            sUi.cerrarHasta = ahora + 3000;
+            avisar(T("Presiona X otra vez para cerrar la sesión"), 3000);
+         }
+      }
+      break;
+   default:
+      break;
+   }
+}
+
+// ---------------------------------------------------------------- registro de la salida
+
+// Al abrir la app se escribe la primera linea de SD:/wiiu/uforce/salida.txt y al cerrarla cada paso (al registro
+// UDP y a ese archivo, abriendolo y cerrandolo cada vez para que quede escrito aunque la consola se trabe y haya que
+// apagarla a la fuerza). Asi se sabe hasta donde llego el ultimo cierre.
+static uint64_t sSalidaDesde; // ms en que empezo el cierre (0 = todavia no)
+
+static void __attribute__((format(printf, 1, 2))) salida(const char *fmt, ...)
+{
+   char linea[200];
+   va_list ap;
+   va_start(ap, fmt);
+   vsnprintf(linea, sizeof(linea), fmt, ap);
+   va_end(ap);
+   uint64_t ms = OSTicksToMilliseconds(OSGetTime());
+   uint64_t desde = sSalidaDesde ? ms - sSalidaDesde : 0;
+   WHBLogPrintf("salida (%u ms): %s", (unsigned)desde, linea);
+   FILE *f = fopen(ARCHIVO_SALIDA, "a");
+   if (f) {
+      if (sSalidaDesde) {
+         fprintf(f, "%6u ms  %s\n", (unsigned)desde, linea);
+      } else {
+         fprintf(f, "           %s\n", linea);
+      }
+      fclose(f);
+   }
+}
+
+// El menu HOME deja a la app en segundo plano: el ciclo principal se detiene hasta que vuelva (o se cierre).
+// WHBProcIsRunning todavia deja pasar una vuelta del ciclo despues de soltar la pantalla: en esa no se dibuja (sin
+// la pantalla, esperar a la GPU podria no terminar nunca, y la orden de cerrar del menu HOME ya no se atenderia).
+static volatile int sFrente = 1;
+
+static uint32_t al_fondo(void *ctx)
+{
+   (void)ctx;
+   sFrente = 0;
+   salida("menu HOME (segundo plano)");
+   return 0;
+}
+
+static uint32_t al_frente(void *ctx)
+{
+   (void)ctx;
+   sFrente = 1;
+   salida("de vuelta del menu HOME");
+   return 0;
+}
+
+static void salida_abrir(void)
+{
+   mkdir("fs:/vol/external01/wiiu", 0777);
+   mkdir(CARPETA_APP, 0777);
+   FILE *f = fopen(ARCHIVO_SALIDA, "w");
+   if (!f) {
+      return;
+   }
+   OSCalendarTime t;
+   OSTicksToCalendarTime(OSGetTime(), &t);
+   fprintf(f, "UForce %s abierto el %04d-%02d-%02d a las %02d:%02d:%02d\n", VERSION, (int)t.tm_year,
+           (int)t.tm_mon + 1, (int)t.tm_mday, (int)t.tm_hour, (int)t.tm_min, (int)t.tm_sec);
+   fclose(f);
+}
+
+static void salida_empezar(void)
+{
+   sSalidaDesde = OSTicksToMilliseconds(OSGetTime());
+}
+
+// ---------------------------------------------------------------- inicio
+
+// El idioma de la consola (Configuracion de la consola), para la primera vez que se abre la app.
+static int idioma_de_la_consola(void)
+{
+   int r = IDIOMA_ES;
+   UCHandle h = UCOpen();
+   if (h < 0) {
+      return r;
+   }
+   uint32_t lengua = 0xFFFFFFFF;
+   UCSysConfig c;
+   memset(&c, 0, sizeof(c));
+   snprintf(c.name, sizeof(c.name), "cafe.language");
+   c.dataType = UC_DATATYPE_UNSIGNED_INT;
+   c.dataSize = sizeof(lengua);
+   c.data = &lengua;
+   if (UCReadSysConfig(h, 1, &c) == 0) {
+      // 1 ingles, 2 frances, 5 espanol, 9 portugues; los demas (japones, aleman, italiano...) en ingles
+      r = lengua == 5 ? IDIOMA_ES : lengua == 2 ? IDIOMA_FR : lengua == 9 ? IDIOMA_PT : IDIOMA_EN;
+      WHBLogPrintf("idioma de la consola: %u", (unsigned)lengua);
+   }
+   UCClose(h);
+   return r;
+}
+
+int main(int argc, char **argv)
+{
+   (void)argc;
+   (void)argv;
+   WHBProcInit();
+   // Iniciar el sistema de sonido calla el sonido de carga de la Wii U, que si no se repite sin fin.
+   AXInitParams audio = {.renderer = AX_INIT_RENDERER_48KHZ, .pipeline = AX_INIT_PIPELINE_SINGLE};
+   AXInitWithParams(&audio);
+   WHBLogUdpInit();
+   WHBLogPrint("UForce " VERSION);
+   salida_abrir();
+   ProcUIRegisterCallback(PROCUI_CALLBACK_RELEASE, al_fondo, NULL, 100);
+   ProcUIRegisterCallback(PROCUI_CALLBACK_ACQUIRE, al_frente, NULL, 100);
+   // controles Pro (y el resto de los mandos inalambricos, que no se usan)
+   KPADInit();
+   WPADEnableURCC(TRUE);
+
+   ajustes_cargar();
+   idioma_poner(ajustes_idioma() >= 0 ? ajustes_idioma() : idioma_de_la_consola());
+   WHBLogPrintf("idioma: %s", idioma_clave(idioma_actual()));
+
+   char info[160];
+   int gpuOk = gpu_iniciar(info, sizeof(info)) == 0;
+   WHBLogPrint(info);
+   if (gpuOk) {
+      texto_iniciar(info, sizeof(info)); // si falla, se ve todo menos las letras
+      WHBLogPrint(info);
+   }
+   red_iniciar();
+   if (gfn_iniciar() != 0) {
+      WHBLogPrint("no se pudo crear el hilo de red");
+   }
+   if (gpuOk && caratulas_iniciar() != 0) {
+      WHBLogPrint("no se pudo crear el hilo de las caratulas");
+   }
+   gfn_conectar();
+
+   int ultimoEstado = -1;
+   while (WHBProcIsRunning()) {
+      gfn_info(&sInfo);
+      if ((int)sInfo.estado != ultimoEstado) {
+         if (sInfo.estado == GFN_LISTO) {
+            lista_nueva();
+         } else {
+            sUi.teclado = sUi.ficha = 0;
+            if (sInfo.estado != GFN_ERROR) {
+               sUi.opciones = 0;
+            }
+         }
+         ultimoEstado = (int)sInfo.estado;
+      }
+      if (!sFrente) {
+         OSSleepTicks(OSMillisecondsToTicks(16)); // en el menu HOME: nada de pantalla (ver al_fondo)
+         continue;
+      }
+      botones();
+
+      if (!gpuOk) {
+         OSSleepTicks(OSMillisecondsToTicks(16));
+         continue;
+      }
+      gpu_cuadro_empezar();
+      texto_cuadro();
+      caratulas_cuadro();
+      for (int drc = 0; drc < 2; drc++) {
+         gpu_pantalla_empezar(drc, FONDO);
+         dibujar();
+         gpu_pantalla_terminar(drc);
+      }
+      gpu_cuadro_terminar();
+      sUi.cuadro++;
+   }
+
+   // Cerrar desde el menu HOME o al apagar: WHBProcIsRunning ya llamo a ProcUIShutdown y la app tiene que terminar
+   // sola. Nada aqui puede esperar sin limite (la consola se quedaria en "cargando" para siempre).
+   salida_empezar();
+   salida("cerrando (estado %d)", (int)sInfo.estado);
+   caratulas_avisar_salida(); // que vaya parando mientras se cierra lo de la red
+   int redOk = gfn_terminar() == 0;
+   salida("%s", redOk ? "hilo de red terminado" : "el hilo de red NO termino");
+   int carOk = caratulas_terminar() == 0;
+   salida("%s", carOk ? "hilo de caratulas terminado" : "el hilo de caratulas NO termino");
+   if (redOk && carOk) {
+      red_terminar(); // con un hilo todavia usandola no se toca
+      salida("red cerrada");
+   }
+   texto_terminar();
+   gpu_terminar();
+   salida("pantalla cerrada");
+   AXQuit();
+   salida("WHBProcShutdown");
+   WHBLogUdpDeinit();
+   WHBProcShutdown();
+   salida("fin de main"); // lo que sigue es de la consola (wut y el sistema)
+   return 0;
+}
