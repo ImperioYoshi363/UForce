@@ -1,11 +1,12 @@
-// La partida de la consola tal cual (gfn.c, partida.c, ws.c, stream.c y rtc/) en la PC, contra el NVIDIA falso de
-// tools/pc/probar_fase2.py: inicia sesion, elige un juego de la biblioteca y lo juega como lo haria la pantalla
-// (toma los cuadros de la cola y los guarda en un .h264 para revisarlos). Imprime en stdout una linea por cada
-// cambio de estado; el registro de la app sale por stderr.
+// La partida de la consola tal cual (gfn.c, partida.c, ws.c, stream.c, audio.c, entrada.c y rtc/) en la PC, contra
+// el NVIDIA falso de tools/pc/probar_fase2.py: inicia sesion, elige un juego de la biblioteca y lo juega como lo haria
+// la pantalla (toma los cuadros de la cola y los guarda en un .h264 para revisarlos, mueve el control con una
+// secuencia fija y anota la vibracion que llega). El sonido lo graba audio_pc.c en un WAV. Imprime en stdout una
+// linea por cada cambio de estado; el registro de la app sale por stderr.
 //
 //   prueba_partida.exe BASE CARPETA JUEGO MODO [segundos]
 //     BASE     http://127.0.0.1:PUERTO del servidor falso (login en /login, CloudMatch en /cloudmatch, /graphql)
-//     CARPETA  donde va cuenta.json y salida.h264
+//     CARPETA  donde va cuenta.json, salida.h264 y salida.wav
 //     JUEGO    el nombre del juego en la biblioteca (se juega su tienda elegida)
 //     MODO     jugar    jugar 'segundos' (8 si no se dice) despues del primer cuadro y luego dejar (- y +)
 //              cancelar dejar en cuanto se vea un lugar en la fila (B)
@@ -20,7 +21,59 @@
 #include <string.h>
 #include <windows.h>
 
+extern const char *audio_pc_wav; // audio_pc.c
+
 static GfnInfo sInfo;
+
+// El control durante la partida, contando desde el primer cuadro: de 1 a 1,6 s A + RT + la palanca izquierda; de
+// 1,6 a 2,2 s B + Y + arriba + LT + la palanca derecha; lo demas suelto. (probar_fase2.py busca esto mismo.)
+static void mando_de_prueba(uint64_t ms, EnMando *m)
+{
+   memset(m, 0, sizeof(*m));
+   if (ms >= 1000 && ms < 1600) {
+      m->botones = EN_A;
+      m->rt = 255;
+      m->lx = 16000;
+      m->ly = -8000;
+   } else if (ms >= 1600 && ms < 2200) {
+      m->botones = EN_B | EN_Y | EN_ARRIBA;
+      m->lt = 255;
+      m->rx = -12000;
+      m->ry = 20000;
+   }
+}
+
+// El teclado y el raton, contando desde el primer cuadro: a los 2,5 s se escribe "Ab@1" y Enter; a los 3 s el raton
+// se mueve (5000, -30) en dos llamadas (mas de lo que cabe en un mensaje: se parte) y hace clic izquierdo; a los
+// 3,5 s se mueve (-40, 25) y a los 3,6 s hace clic derecho. (probar_fase2.py busca esto mismo.)
+static int sPasoTeclado;
+
+static void teclado_raton_de_prueba(uint64_t ms)
+{
+   if (sPasoTeclado == 0 && ms >= 2500) {
+      for (const char *c = "Ab@1"; *c; c++) {
+         uint16_t vk, scan, mods;
+         if (en_tecla_de(*c, &vk, &scan, &mods)) {
+            stream_tecla(vk, scan, mods);
+         }
+      }
+      stream_tecla(0x0D, 0x1C, 0); // Enter
+      sPasoTeclado = 1;
+   } else if (sPasoTeclado == 1 && ms >= 3000) {
+      stream_raton_mover(3000, -20);
+      stream_raton_mover(2000, -10);
+      stream_raton_boton(EN_RATON_IZQ, 1);
+      stream_raton_boton(EN_RATON_IZQ, 0);
+      sPasoTeclado = 2;
+   } else if (sPasoTeclado == 2 && ms >= 3500) {
+      stream_raton_mover(-40, 25);
+      sPasoTeclado = 3;
+   } else if (sPasoTeclado == 3 && ms >= 3600) {
+      stream_raton_boton(EN_RATON_DER, 1);
+      stream_raton_boton(EN_RATON_DER, 0);
+      sPasoTeclado = 4;
+   }
+}
 
 static const char *NOMBRES[] = {"TRABAJANDO", "CODIGO", "LISTO", "ERROR", "PREPARANDO", "JUGANDO", "FIN"};
 
@@ -67,6 +120,9 @@ int main(int argc, char **argv)
    snprintf(gq, sizeof(gq), "%s/graphql", argv[1]);
    gfn_prueba_urls(login, cm, gq, argv[2]);
    snprintf(ruta, sizeof(ruta), "%s/salida.h264", argv[2]);
+   static char wav[300];
+   snprintf(wav, sizeof(wav), "%s/salida.wav", argv[2]);
+   audio_pc_wav = wav;
 
    red_iniciar();
    stream_iniciar();
@@ -105,9 +161,21 @@ int main(int argc, char **argv)
          bytes += (uint64_t)c.largo;
          if (!primerCuadro) {
             primerCuadro = gfn_ahora_ms();
+            sPasoTeclado = 0;
             printf("PRIMER CUADRO | %d bytes | %s\n", c.largo, c.clave ? "IDR" : "no IDR");
          }
          stream_soltar_cuadro();
+      }
+      // el control y la vibracion, como botones_juego y vibrar en main.c
+      if (sInfo.estado == GFN_JUGANDO && primerCuadro) {
+         EnMando m;
+         mando_de_prueba(gfn_ahora_ms() - primerCuadro, &m);
+         stream_mando(&m);
+         teclado_raton_de_prueba(gfn_ahora_ms() - primerCuadro);
+      }
+      StVibracion vib;
+      if (stream_tomar_vibracion(&vib)) {
+         printf("VIBRACION fuerte %u | debil %u\n", (unsigned)vib.fuerte, (unsigned)vib.debil);
       }
 
       if (sInfo.estado == GFN_ERROR) {
@@ -145,6 +213,12 @@ int main(int argc, char **argv)
                 "plis %u | srtpMalos %u | resincronias %u\n",
                 s.paqVideo, s.tirados, s.nacks, s.recuperados, s.rtx, s.rtxRelleno, s.twcc, s.plis, s.srtpMalos,
                 s.resincronias);
+         StEstadExtra x;
+         stream_estad_extra(&x);
+         printf("EXTRA version %d | informes %u | saltados %u | vibraciones %u | audio %u | perdidos %u | "
+                "errores %u | tocando %d | teclas %u | clics %u | movimientos %u | eventos_perdidos %u\n",
+                x.version, x.informes, x.saltados, x.vibraciones, x.audio.paquetes, x.audio.perdidos,
+                x.audio.errores, x.audio.activo, x.teclas, x.clics, x.movimientos, x.eventosPerdidos);
          printf("DEJO (- y +)\n");
          dejado = 1;
          gfn_dejar();

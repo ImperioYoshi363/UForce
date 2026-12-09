@@ -72,6 +72,27 @@ static void liberar(void)
    sHaveOut = 0;
 }
 
+// Prepara la biblioteca sobre sMem (ya reservada) y la deja lista para decodificar. *abierto = 1 si H264DECOpen
+// funciono (para cerrarlo si lo que sigue falla).
+static H264Error iniciar(int *abierto)
+{
+   H264Error e = H264DECInitParam(sMemSize, sMem);
+   if (e == H264_ERROR_OK) {
+      e = H264DECSetParam_FPTR_OUTPUT(sMem, on_output);
+   }
+   if (e == H264_ERROR_OK) {
+      e = H264DECSetParam_OUTPUT_PER_FRAME(sMem, 1);
+   }
+   if (e == H264_ERROR_OK) {
+      e = H264DECOpen(sMem);
+      *abierto = e == H264_ERROR_OK;
+   }
+   if (e == H264_ERROR_OK) {
+      e = H264DECBegin(sMem);
+   }
+   return e;
+}
+
 int dec_open(char *info, int infoLen)
 {
    if (sMem) {
@@ -112,23 +133,32 @@ int dec_open(char *info, int infoLen)
       }
    }
 
-   e = H264DECInitParam(sMemSize, sMem);
-   if (e == H264_ERROR_OK) {
-      e = H264DECSetParam_FPTR_OUTPUT(sMem, on_output);
-   }
-   if (e == H264_ERROR_OK) {
-      e = H264DECSetParam_OUTPUT_PER_FRAME(sMem, 1);
-   }
    int abierto = 0;
-   if (e == H264_ERROR_OK) {
-      e = H264DECOpen(sMem);
-      abierto = e == H264_ERROR_OK;
-   }
-   if (e == H264_ERROR_OK) {
-      e = H264DECBegin(sMem);
-   }
+   e = iniciar(&abierto);
    snprintf(info, infoLen, "decodificador: %u KB, seg=0x%X/0x%X, abrir=0x%X", (unsigned)(sMemSize / 1024),
             (unsigned)seg, (unsigned)segFrames, (unsigned)e);
+   if (e != H264_ERROR_OK) {
+      if (abierto) {
+         H264DECClose(sMem);
+      }
+      liberar();
+      return -1;
+   }
+   return 0;
+}
+
+int dec_reiniciar(char *info, int infoLen)
+{
+   if (!sMem) {
+      snprintf(info, infoLen, "el decodificador no estaba abierto");
+      return -1;
+   }
+   H264DECFlush(sMem);
+   H264DECEnd(sMem);
+   H264DECClose(sMem);
+   int abierto = 0;
+   H264Error e = iniciar(&abierto);
+   snprintf(info, infoLen, "decodificador reiniciado (0x%X)", (unsigned)e);
    if (e != H264_ERROR_OK) {
       if (abierto) {
          H264DECClose(sMem);

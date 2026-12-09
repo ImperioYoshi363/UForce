@@ -76,6 +76,7 @@ void pc_arrancar(Pc *pc);
 int pc_paso(Pc *pc, int esperaMs); // recibe, procesa y atiende los tiempos; devuelve el estado
 int pc_socket(const Pc *pc);
 int pc_enviar(Pc *pc, const char *canal, int texto, const void *d, int n);
+int pc_sin_confirmar(const Pc *pc); // lo mandado por los canales de datos que el servidor todavia no confirmo
 void pc_pedir_clave(Pc *pc);
 void pc_poner_tasa(Pc *pc, uint32_t bps);
 void pc_estad(const Pc *pc, PcEstad *e);

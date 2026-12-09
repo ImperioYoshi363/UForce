@@ -1,5 +1,5 @@
 #-------------------------------------------------------------------------------
-# UForce: GeForce NOW en la Wii U (fase 2: sesion, biblioteca y video). Plantilla estandar de wut.
+# UForce: GeForce NOW en la Wii U (fase 3: sesion, biblioteca, video, sonido, controles y vibracion). Plantilla de wut.
 # Compilar: C:\devkitPro\msys2\usr\bin\bash.exe -lc "make -C /c/wiiu-projects/wup-UForce/wiiu/uforce"
 #-------------------------------------------------------------------------------
 .SUFFIXES:
@@ -33,7 +33,7 @@ CXXFLAGS	:= $(CFLAGS)
 ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	-g $(ARCH) $(RPXSPECS) -Wl,-Map,$(notdir $*.map)
 
-LIBS	:=	-lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lfreetype -lpng -lbz2 -lbrotlidec -lbrotlicommon -lz -lwut -lm
+LIBS	:=	-lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lfreetype -lpng -lbz2 -lbrotlidec -lbrotlicommon -lz -lopus -lwut -lm
 # wiiu/libs/wiiu va primero: la mbedTLS y el curl de GreenU (ver wiiu/libs/build_wiiu.sh)
 LIBDIRS	:=	$(TOPDIR)/../libs/wiiu $(PORTLIBS) $(WUT_ROOT)
 

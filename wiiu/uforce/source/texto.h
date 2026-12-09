@@ -16,6 +16,8 @@ float texto(float x, float y, float tam, uint32_t color, const char *s);
 float texto_centrado(float cx, float y, float tam, uint32_t color, const char *s);
 // Igual, terminando en xDer.
 float texto_derecha(float xDer, float y, float tam, uint32_t color, const char *s);
+// 1 si la fuente tiene el caracter cp (Unicode).
+int texto_tiene(uint32_t cp);
 // Ancho que tendria s (virtual).
 float texto_ancho(float tam, const char *s);
 // Alto de una linea (virtual).

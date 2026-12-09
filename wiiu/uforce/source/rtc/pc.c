@@ -1668,6 +1668,11 @@ int pc_socket(const Pc *pc)
    return pc->sock;
 }
 
+int pc_sin_confirmar(const Pc *pc)
+{
+   return pc->sctp ? sctp_pendientes(pc->sctp) : 0;
+}
+
 int pc_enviar(Pc *pc, const char *canal, int texto, const void *d, int n)
 {
    if (pc->estado != PC_LISTA || !pc->sctp) {

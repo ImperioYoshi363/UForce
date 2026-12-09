@@ -1,13 +1,18 @@
-// La transmision de un juego de GeForce NOW: la conexion WebRTC (rtc/pc.c) en su propio hilo y una cola de cuadros
-// H.264 para el hilo principal. Viene de GreenU (stream.c), sin el protocolo de xCloud: aqui el servidor hace la
-// oferta, los candidatos llegan por la senalizacion en cualquier momento y el audio, los controles y la vibracion
-// son de la fase 3.
+// La transmision de un juego de GeForce NOW: la conexion WebRTC (rtc/pc.c) en su propio hilo, una cola de cuadros
+// H.264 para el hilo principal, el sonido (audio.c) y el control, el teclado, el raton y la vibracion por
+// input_channel_v1 (entrada.c).
+// Viene de GreenU (stream.c), sin el protocolo de xCloud: aqui el servidor hace la oferta y los candidatos llegan por
+// la senalizacion en cualquier momento.
 //
 // Quien la usa:
 //   hilo de red (partida.c): stream_crear (oferta -> respuesta) -> stream_arrancar -> stream_candidato... ->
 //                            stream_estado ... -> stream_terminar
-//   hilo principal (main.c): stream_tomar_cuadro / stream_soltar_cuadro, stream_pedir_clave
+//   hilo principal (main.c): stream_tomar_cuadro / stream_soltar_cuadro, stream_pedir_clave, stream_mando,
+//                            stream_tecla, stream_raton_..., stream_tomar_vibracion
+// El audio lo toca el mismo hilo de la conexion.
 #pragma once
+#include "audio.h"
+#include "entrada.h"
 #include "rtc/pc.h"
 
 #include <stdint.h>
@@ -39,6 +44,18 @@ StEstado stream_estado(char *motivo, int max);
 // Estadisticas de la conexion y de la cola de cuadros.
 void stream_estad(PcEstad *e, uint32_t *encolados, uint32_t *desbordes);
 
+typedef struct
+{
+   AudioEstad audio;     // del ultimo segundo
+   int version;          // del protocolo de los controles (0 = el servidor todavia no saludo)
+   uint32_t informes;    // estados del control mandados
+   uint32_t saltados;    // no mandados porque lo anterior seguia sin confirmar
+   uint32_t vibraciones; // ordenes de vibracion que llegaron
+   uint32_t teclas, clics, movimientos; // del teclado en pantalla y del raton (la pantalla tactil)
+   uint32_t eventosPerdidos;            // teclas o clics que no cupieron en la cola
+} StEstadExtra;
+void stream_estad_extra(StEstadExtra *e);
+
 // ---- hilo principal
 typedef struct
 {
@@ -52,3 +69,18 @@ int stream_tomar_cuadro(StCuadro *c);
 void stream_soltar_cuadro(void);
 // El decodificador fallo: pedir un cuadro clave (y no entregar nada hasta que llegue).
 void stream_pedir_clave(void);
+// Estado del control (se manda en cuanto cambia y cada 16 ms aunque no cambie).
+void stream_mando(const EnMando *m);
+// Una tecla (apretar y soltar), con su codigo virtual de Windows, su scancode y los modificadores (EN_MOD_...).
+void stream_tecla(uint16_t vk, uint16_t scan, uint16_t mods);
+// El raton: mover (relativo, en pixeles de la imagen; se suma hasta que sale) y apretar o soltar un boton
+// (EN_RATON_...). Todo sale en el orden en que se pidio.
+void stream_raton_mover(int dx, int dy);
+void stream_raton_boton(int boton, int abajo);
+
+typedef struct
+{
+   uint16_t fuerte, debil; // motores grande y chico del mando de Xbox, 0..65535 (vibran hasta la siguiente orden)
+} StVibracion;
+// La ultima orden de vibracion del juego; 1 si llego una nueva desde la vez anterior.
+int stream_tomar_vibracion(StVibracion *v);

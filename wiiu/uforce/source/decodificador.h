@@ -25,6 +25,11 @@ int32_t dec_decode(const uint8_t *au, uint32_t len, double timestamp, uint64_t *
 // Ultimo cuadro que salio del decodificador (NULL si aun no hay ninguno). La CPU puede leerlo.
 const FrameNV12 *dec_frame(void);
 
+// Cierra y vuelve a abrir el decodificador sobre la misma memoria, sin soltar los cuadros: el ultimo que salio
+// (dec_frame) se sigue pudiendo mostrar. Para cuando el video cambia de parametros (un SPS nuevo) o el decodificador
+// se traba. Devuelve 0 si funciono; si no, queda cerrado como con dec_close.
+int dec_reiniciar(char *info, int infoLen);
+
 // Cuantos cuadros ha entregado el decodificador desde dec_open().
 uint32_t dec_output_count(void);
 

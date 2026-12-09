@@ -15,7 +15,7 @@ NVIDIA. Necesitas tu propia cuenta de GeForce NOW (la gratuita sirve).
 | 0 | Herramienta en la PC: capturar el video real de GeForce NOW y probarlo en el reproductor de la consola | lista (8 dic 2026): la Wii U decodifica la captura real a 60 fps, 8.2 ms por cuadro, sin errores |
 | 1 | Inicio de sesión con código (y QR) y biblioteca con carátulas en la Wii U | lista (8 dic 2026): en la consola inició sesión con el código, cargó los 26 juegos de la cuenta con sus 26 carátulas y al volver a abrir renovó la sesión sin código |
 | 2 | Sesión, fila, anuncios, señalización y WebRTC hasta ver video | lista (8 dic 2026): en la consola pasó la fila (del lugar 79, unos 2 min), conectó con el servidor de Texas y mostró Fortnite a 1280x720 y 60 fps, sin paquetes perdidos; al salir con − y + cerró la sesión. En la PC pasa 59/59 contra un NVIDIA falso |
-| 3 | Controles, audio y vibración | pendiente |
+| 3 | Controles, audio, vibración, teclado y ratón | funciona en la consola (8 dic 2026), menos la vibración: el servidor no la manda. En la PC pasa 80/80 contra un NVIDIA falso |
 | 4 | Pulido: aviso antes de la hora, reconexión, idiomas | pendiente |
 
 ## Lo que manda GeForce NOW (primera captura real, 8 dic 2026)
@@ -49,18 +49,45 @@ Cuenta gratuita, zona NP-DAL-04 (Texas), Fortnite:
   `NvExtendedCommandMessage` y un `SESSION_LENGTH_TIMER` (para el aviso de la hora, fase 4); por
   `input_channel_v1` llegan 4 bytes (`0e 02 03 00`, el saludo de los controles, fase 3).
 
-## La app (wiiu/uforce, fase 2)
+## La app (wiiu/uforce, fase 3)
 
 `uforce.wuhb`: inicia sesión con un código en la página de NVIDIA (o escaneando el QR con el celular), guarda la
 sesión en la SD y muestra tu biblioteca de GeForce NOW con carátulas, buscador y opciones (idioma, actualizar,
 cerrar sesión). Funciona con el GamePad y los controles Pro.
 
-Jugar (fase 2, solo video): A en un juego abre su ficha; arriba/abajo elige la tienda y A empieza. La app pide un
-servidor, muestra tu lugar en la fila (la cuenta gratis tiene fila y un anuncio, que se contesta solo), se conecta
-y muestra el juego a 1280x720 y 60 fps en la TV y el GamePad. B cancela mientras se prepara; mantener − y +
-1.5 s sale del juego y cierra la sesión en la nube. Tocar la pantalla del GamePad muestra los números de la
-conexión (fps, Mbps, paquetes, NACK, RTX, transport-cc). El sonido y los controles dentro del juego llegan en la
-fase 3.
+Jugar: A en un juego abre su ficha; arriba/abajo elige la tienda y A empieza. La app pide un servidor, muestra tu
+lugar en la fila (la cuenta gratis tiene fila y un anuncio, que se contesta solo), se conecta y muestra el juego a
+1280x720 y 60 fps en la TV y el GamePad, con su sonido. B cancela mientras se prepara; mantener − y + 1.5 s sale
+del juego y cierra la sesión en la nube. El botón **Números** (arriba a la derecha del GamePad) muestra los
+números de la conexión (fps, Mbps, paquetes, NACK, RTX, transport-cc, el audio, los controles, el teclado y el
+ratón).
+
+En el juego, el GamePad y los controles Pro son un solo mando de Xbox, por posición como en GreenU: el botón de
+abajo (B) es la A de Xbox, el de la derecha (A) la B, el de la izquierda (Y) la X y el de arriba (X) la Y; L/R son
+LB/RB, ZL/ZR los gatillos (todo o nada), + es Menú y − es Vista. Con los controles Pro cuenta la palanca que más se
+mueva. La app ya sabe mover los motores del GamePad y de los controles Pro (solo prenden o apagan: la fuerza se
+imita prendiéndolos más o menos seguido), pero en la consola todavía no llega ninguna vibración: en Fortnite, Crash
+Bandicoot y Cuphead el servidor no mandó nada por el canal de los controles.
+
+Para las tiendas y los menús de PC (iniciar sesión en Steam, Epic, Ubisoft...), la pantalla del GamePad es un ratón
+como el panel de una laptop: el dedo mueve el puntero (no importa dónde se toque), tocar y soltar sin moverlo es el
+clic izquierdo y dejar el dedo quieto 0.65 s, el derecho. El botón **Teclado** (arriba a la derecha del GamePad)
+abre un teclado de PC de Estados Unidos abajo en las dos pantallas: letras, números, símbolos, Mayúsculas (una vez
+o fija), Borrar, Tab, Esc, Enter, flechas, Home, End, Del, PgUp, PgDn, F5 y F11. Se toca o se usa con la cruz y A;
+B borra, X es espacio, Y Mayúsculas, + Enter y − lo cierra. Con el teclado abierto los botones no llegan al juego.
+Lo que se escribe no queda en el registro (solo cuántas teclas). Epic, Ubisoft y Xbox también se pueden
+enlazar a la cuenta de NVIDIA en play.geforcenow.com (Ajustes → Conexiones) para no iniciar sesión en el juego.
+
+Algunos juegos cambian la resolución de la pantalla del servidor al arrancar o al ponerlos en pantalla completa
+(Crash Bandicoot lo hace, también en la app oficial de Android), y el servidor manda el video con parámetros nuevos
+(el SPS: tamaño, perfil, nivel). El decodificador de la Wii U no sigue con ellos: falla con todos los cuadros y el
+video se queda congelado mientras el sonido sigue. Por eso la app revisa el SPS de cada cuadro clave y, si cambió o
+si un cuadro clave falla, cierra el decodificador, lo vuelve a abrir y repite ese cuadro (mientras tanto queda en
+pantalla el último). Probado en la consola con Crash el 8 dic 2026. El registro anota el SPS de cada partida y cada
+reinicio. Si el tamaño nuevo es 1920x1080 se ve, pero la consola decodifica 1080p a unos 50 fps (menos de los 60 que
+manda el servidor) y da brincos cada pocos segundos; más grande que eso no se puede decodificar. Si el tamaño no es
+16:9 (Crash cambia a 1152x720, que es 16:10), el video se ve con su proporción, centrado y con barras negras, en
+lugar de estirado.
 
 - Compilar: `C:\devkitPro\msys2\usr\bin\bash.exe -lc "make -C /c/wiiu-projects/wup-UForce/wiiu/uforce"`
 - Instalar: copiar `wiiu/uforce/uforce.wuhb` a `SD:/wiiu/apps/`.
@@ -82,7 +109,10 @@ fase 3.
   - `python -I tools/pc/probar_fase2.py`: jugar en 4 casos (partida completa, cancelar en la fila, el servidor
     dice BYE, el servidor no manda la oferta). El streamer falso (aiortc) manda la captura real de `videos/`,
     pierde el 2 % de los paquetes para que se recuperen por RTX y revisa la retroalimentación transport-cc de la
-    app paquete por paquete.
+    app paquete por paquete. También manda sonido (440 Hz a la izquierda y 880 Hz a la derecha, que la app graba
+    en un WAV), saluda por `input_channel_v1`, revisa cada estado del control que manda la app, las teclas
+    (`Ab@1` y Enter, con Shift) y el ratón (movimientos partidos en pasos de 4096 o menos, en orden con los
+    clics), y le manda órdenes de vibración.
 - `udp_log.py`: muestra el registro que manda la consola.
 - `arte/hacer_arte.py`: dibuja el ícono y las pantallas de arranque.
 
@@ -92,3 +122,4 @@ El código es propio; el protocolo se estudió en:
 
 - [Kasumi](https://github.com/p0mpurin/Kasumi) (GPL-3.0), cliente de GeForce NOW para la New 3DS.
 - [OpenNOW-Vita](https://github.com/OpenCloudGaming/OpenNOW-vita) (MPL-2.0), cliente para la PS Vita.
+- [CloudNow](https://github.com/owenselles/CloudNow) (MIT), cliente para Apple TV: el formato de la vibración.

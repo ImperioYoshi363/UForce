@@ -250,6 +250,11 @@ static float recorrer(float x, float y, float tam, uint32_t color, const char *s
    return (pluma - inicio) / esc;
 }
 
+int texto_tiene(uint32_t cp)
+{
+   return sCara && FT_Get_Char_Index(sCara, cp) != 0;
+}
+
 float texto(float x, float y, float tam, uint32_t color, const char *s)
 {
    return recorrer(x, y, tam, color, s, 1);

@@ -23,6 +23,17 @@
 #define ESPERA_CONEXION_MS 40000  // de arrancar al primer cuadro (el candidato del servidor llega por la senalizacion)
 #define MAX_PENDIENTES 8          // candidatos remotos esperando al hilo de la conexion
 
+// Los controles (ver entrada.h), con los tiempos de Kasumi
+#define CANAL_ENTRADA "input_channel_v1"
+#define CADA_MANDO_MS 16     // el estado se repite aunque no cambie, para que el servidor no lo de por viejo
+#define MANDO_MIN_MS 4       // entre dos estados que si cambian
+#define LATIDO_MS 2000
+#define SIN_SALUDO_MS 1500   // el servidor no saluda por el canal: se usa la version 2
+#define MAX_SIN_CONFIRMAR 32 // con tanto mandado sin confirmar (la red se atoro) el estado espera: el siguiente lo trae
+#define EVENTOS 64           // teclas y botones del raton esperando al hilo de la conexion
+#define MOVER_MIN_MS 8       // entre dos movimientos del raton (lo que se mueve entretanto se suma)
+#define PULSAR_MS 40         // una tecla o un boton del raton queda apretado esto antes de lo siguiente (Kasumi: 55)
+
 typedef struct
 {
    uint8_t *datos;
@@ -43,6 +54,11 @@ static uint32_t sMensajes, sCuadrosRecibidos, sAudQuitados;
 static uint64_t sUltimoEncolado;
 static uint32_t sTiradosCola, sCongelados, sMsCongelado;
 static uint32_t sAlEncolar[4]; // recibidos, tirados por la cola, tirados y resincronias de la red
+// controles: desde cuando estan abiertos los canales, y lo ultimo mandado
+static uint64_t sCanalesMs, sCanalesUs, sUltimoLatido, sUltimoMando, sUltimoAudio;
+static uint32_t sMandoEnviado, sCambiosAnotados, sDesconocidos;
+static uint32_t sControlAntes; // botones y gatillos (bits 16 y 17) del ultimo estado mandado
+static uint32_t sMsgControl, sMsgOtros; // mensajes de control_channel y de los demas canales (para el registro)
 
 // compartido con el hilo principal y el de red (sCola)
 static OSMutex sCola;
@@ -52,6 +68,27 @@ static int sEsperarClave, sPedirClave;
 static uint32_t sDesbordes;
 static char sPendientes[MAX_PENDIENTES][160];
 static int sNumPendientes;
+static EnMando sMando;
+static uint32_t sMandoVersion;
+static StVibracion sVib;
+static int sVibNueva;
+static StEstadExtra sExtra;
+// teclas y botones del raton, en orden; el movimiento del raton que todavia no se mando se va sumando aparte
+typedef struct
+{
+   uint8_t tipo, abajo; // EV_...
+   uint16_t a, b, c;    // tecla: codigo virtual, scancode y modificadores; boton: cual; mover: dx y dy
+} Evento;
+enum
+{
+   EV_TECLA = 1,
+   EV_BOTON,
+   EV_MOVER,
+};
+static Evento sEventos[EVENTOS];
+static int sEvIni, sEvN;
+static int32_t sMovX, sMovY;
+static uint64_t sUltimoMover, sPausaHasta; // solo el hilo de la conexion
 
 static void terminar_con(const char *motivo)
 {
@@ -68,27 +105,88 @@ static void terminar_con(const char *motivo)
 static void en_canales(void *ud)
 {
    (void)ud;
+   sCanalesMs = plat_ms();
+   sCanalesUs = plat_us();
    plat_log("stream: canales de datos abiertos");
+}
+
+static int contiene(const uint8_t *d, int n, const char *s)
+{
+   int m = (int)strlen(s);
+   for (int i = 0; i + m <= n; i++) {
+      if (memcmp(d + i, s, (size_t)m) == 0) {
+         return 1;
+      }
+   }
+   return 0;
+}
+
+static void anotar_mensaje(const char *canal, int texto, const uint8_t *d, int n)
+{
+   if (texto) {
+      plat_log("stream: <- %s (%d bytes) %.*s", canal, n, n > 300 ? 300 : n, (const char *)d);
+   } else {
+      char hex[3 * 24 + 1];
+      int k = 0;
+      for (int i = 0; i < n && i < 24; i++) {
+         k += snprintf(hex + k, sizeof(hex) - (size_t)k, "%02x ", d[i]);
+      }
+      hex[k] = 0;
+      plat_log("stream: <- %s (%d bytes, binario) %s", canal, n, hex);
+   }
+}
+
+// Lo que manda el servidor por el canal de los controles: el saludo con la version y las ordenes de vibracion.
+static void en_entrada(const uint8_t *d, int n)
+{
+   int v = sExtra.version ? 0 : en_saludo(d, n);
+   if (v) {
+      sExtra.version = v;
+      plat_log("stream: saludo de los controles por %s a los %u ms: version %d", CANAL_ENTRADA,
+               (unsigned)(plat_ms() - sCanalesMs), v);
+      return;
+   }
+   int mando;
+   uint16_t fuerte, debil;
+   if (en_vibracion(d, n, &mando, &fuerte, &debil)) {
+      sExtra.vibraciones++;
+      if (sExtra.vibraciones <= 5 || sExtra.vibraciones % 100 == 0) {
+         plat_log("stream: vibracion %u: mando %d, motor grande %u, chico %u", (unsigned)sExtra.vibraciones, mando,
+                  (unsigned)fuerte, (unsigned)debil);
+      }
+      // la consola es un solo mando para el juego: cualquier orden es para el
+      OSLockMutex(&sCola);
+      sVib.fuerte = fuerte;
+      sVib.debil = debil;
+      sVibNueva = 1;
+      OSUnlockMutex(&sCola);
+      return;
+   }
+   if (++sDesconocidos <= 10 || sDesconocidos % 100 == 0) {
+      anotar_mensaje(CANAL_ENTRADA, 0, d, n);
+   }
 }
 
 static void en_mensaje(void *ud, const char *canal, int texto, const uint8_t *d, int n)
 {
    (void)ud;
    sMensajes++;
-   if (sMensajes > 40 && sMensajes % 100 != 0) {
+   if (!texto && strcmp(canal, CANAL_ENTRADA) == 0) {
+      en_entrada(d, n);
       return;
    }
-   if (texto) {
-      plat_log("stream: <- %s (%d bytes) %.*s", canal, n, n > 300 ? 300 : n, (const char *)d);
-   } else {
-      char hex[3 * 16 + 1];
-      int k = 0;
-      for (int i = 0; i < n && i < 16; i++) {
-         k += snprintf(hex + k, sizeof(hex) - (size_t)k, "%02x ", d[i]);
-      }
-      hex[k] = 0;
-      plat_log("stream: <- %s (%d bytes, binario) %s", canal, n, hex);
+   // control_channel manda unos 40 mensajes al empezar: al registro van los primeros y luego uno de cada 200, mas
+   // los avisos del tiempo que queda (para la fase 4)
+   uint32_t k = strcmp(canal, "control_channel") == 0 ? ++sMsgControl : ++sMsgOtros;
+   if (k <= 8 || k % 200 == 0 || (texto && contiene(d, n, "timerNotification"))) {
+      anotar_mensaje(canal, texto, d, n);
    }
+}
+
+static void en_audio(void *ud, const uint8_t *rtp, int n)
+{
+   (void)ud;
+   audio_rtp(rtp, n);
 }
 
 // NVIDIA pone el AUD (delimitador de cuadro, NAL 9) al FINAL de cada cuadro, no al principio. Se quita para que el
@@ -193,6 +291,151 @@ static void en_video(void *ud, const uint8_t *au, int n, int clave)
    }
 }
 
+// ---------------------------------------------------------------- los controles
+
+static const char *botones_texto(uint16_t b, char *o, int max)
+{
+   static const char *NOMBRES[16] = {"arriba", "abajo", "izq", "der", "Menu", "Vista", "LS", "RS",
+                                     "LB",     "RB",    "Guia", "?",  "A",    "B",     "X",  "Y"};
+   int k = 0;
+   o[0] = 0;
+   for (int i = 0; i < 16; i++) {
+      if (b & (1u << i)) {
+         k += snprintf(o + k, (size_t)(max - k), "%s%s", k ? "+" : "", NOMBRES[i]);
+         if (k >= max) {
+            break;
+         }
+      }
+   }
+   return k ? o : "nada";
+}
+
+// El latido y el estado del control: en cuanto cambia (con MANDO_MIN_MS entre uno y otro) y cada CADA_MANDO_MS
+// aunque no cambie. Todo por input_channel_v1, que es confiable: si la red se atora, lo mandado se junta esperando
+// confirmacion y ahi el estado espera (el siguiente lleva lo mas nuevo), como Kasumi, que lo manda "con perdida".
+static void mandar_entrada(uint64_t ahora)
+{
+   if (!sCanalesMs) {
+      return;
+   }
+   if (!sExtra.version) {
+      if (ahora - sCanalesMs < SIN_SALUDO_MS) {
+         return;
+      }
+      sExtra.version = 2;
+      plat_log("stream: el servidor no saludo por %s en %d ms: los controles van con la version 2", CANAL_ENTRADA,
+               SIN_SALUDO_MS);
+   }
+   if (ahora - sUltimoLatido >= LATIDO_MS) {
+      uint8_t l[4];
+      pc_enviar(sPc, CANAL_ENTRADA, 0, l, en_latido(l));
+      sUltimoLatido = ahora;
+   }
+   EnMando m;
+   uint32_t v;
+   OSLockMutex(&sCola);
+   m = sMando;
+   v = sMandoVersion;
+   OSUnlockMutex(&sCola);
+   uint64_t desde = ahora - sUltimoMando;
+   if (desde < (v == sMandoEnviado ? CADA_MANDO_MS : MANDO_MIN_MS)) {
+      return;
+   }
+   sUltimoMando = ahora;
+   if (pc_sin_confirmar(sPc) > MAX_SIN_CONFIRMAR) {
+      sExtra.saltados++;
+      return;
+   }
+   uint8_t b[EN_MAX];
+   int n = en_mando(&m, plat_us() - sCanalesUs, sExtra.version, b);
+   if (pc_enviar(sPc, CANAL_ENTRADA, 0, b, n) < 0) {
+      return;
+   }
+   sExtra.informes++;
+   sMandoEnviado = v;
+   // al registro: el primero y los primeros cambios de botones o gatillos (las palancas no: serian demasiados)
+   uint32_t control = m.botones | (m.lt > 127 ? 0x10000u : 0) | (m.rt > 127 ? 0x20000u : 0);
+   if (sExtra.informes == 1 || (control != sControlAntes && sCambiosAnotados < 30)) {
+      char t[96];
+      if (sExtra.informes > 1) {
+         sCambiosAnotados++;
+      }
+      plat_log("stream: control (informe %u, %d bytes): %s%s%s, palancas %d/%d %d/%d", (unsigned)sExtra.informes, n,
+               botones_texto(m.botones, t, sizeof(t)), m.lt > 127 ? " +LT" : "", m.rt > 127 ? " +RT" : "", m.lx,
+               m.ly, m.rx, m.ry);
+   }
+   sControlAntes = control;
+}
+
+// Lo que el raton puede moverse en un mensaje, con el signo.
+static int paso_raton(int v)
+{
+   return v < -EN_RATON_MAX_PASO ? -EN_RATON_MAX_PASO : v > EN_RATON_MAX_PASO ? EN_RATON_MAX_PASO : v;
+}
+
+// Las teclas y los botones del raton salen en el orden en que llegaron, siempre (por el canal confiable); el
+// movimiento sumado sale cada MOVER_MIN_MS si lo mandado ya se confirmo (si no, se sigue sumando: no se pierde).
+// Despues de apretar algo se espera PULSAR_MS: si se suelta en el mismo milisegundo, hay juegos que no lo ven.
+// En el registro solo se cuentan: las teclas pueden ser una contrasena.
+static void mandar_eventos(uint64_t ahora)
+{
+   if (ahora < sPausaHasta) {
+      return;
+   }
+   for (int k = 0; k < 16; k++) {
+      Evento e;
+      int hay = 0;
+      OSLockMutex(&sCola);
+      if (sEvN > 0) {
+         e = sEventos[sEvIni];
+         sEvIni = (sEvIni + 1) % EVENTOS;
+         sEvN--;
+         hay = 1;
+      } else if ((sMovX || sMovY) && ahora - sUltimoMover >= MOVER_MIN_MS
+                 && pc_sin_confirmar(sPc) <= MAX_SIN_CONFIRMAR) {
+         int dx = paso_raton(sMovX);
+         int dy = paso_raton(sMovY);
+         sMovX -= dx;
+         sMovY -= dy;
+         e = (Evento){.tipo = EV_MOVER, .a = (uint16_t)(int16_t)dx, .b = (uint16_t)(int16_t)dy};
+         sUltimoMover = ahora;
+         hay = 1;
+      }
+      OSUnlockMutex(&sCola);
+      if (!hay) {
+         return;
+      }
+      uint8_t b[EN_MAX];
+      uint64_t us = plat_us() - sCanalesUs;
+      int n = 0;
+      switch (e.tipo) {
+      case EV_TECLA:
+         n = en_tecla(e.a, e.b, e.c, e.abajo, us, sExtra.version, b);
+         if (e.abajo && sExtra.teclas++ == 0) {
+            plat_log("stream: primera tecla del teclado en pantalla");
+         }
+         break;
+      case EV_BOTON:
+         n = en_raton_boton(e.a, e.abajo, us, sExtra.version, b);
+         if (e.abajo && sExtra.clics++ < 5) {
+            plat_log("stream: clic %s del raton", e.a == EN_RATON_DER ? "derecho" : "izquierdo");
+         }
+         break;
+      default:
+         n = en_raton_mover((int16_t)e.a, (int16_t)e.b, us, sExtra.version, b);
+         if (sExtra.movimientos++ == 0) {
+            plat_log("stream: primer movimiento del raton (%d, %d)", (int16_t)e.a, (int16_t)e.b);
+         }
+         break;
+      }
+      pc_enviar(sPc, CANAL_ENTRADA, 0, b, n);
+      if (e.tipo != EV_MOVER && e.abajo) {
+         sPausaHasta = ahora + PULSAR_MS;
+         return;
+      }
+   }
+}
+
 // ---------------------------------------------------------------- el hilo de la conexion
 
 // lo que habia en el informe anterior; hilo() lo pone en cero en cada partida (los contadores de Pc empiezan de 0)
@@ -213,6 +456,17 @@ static void informe(uint64_t ahora)
             (unsigned)s.rttMs, (unsigned)s.rtx, (unsigned)s.rtxRelleno, (unsigned)s.plis, (unsigned)s.relleno,
             (unsigned)s.twcc, (unsigned)s.srtpMalos, (unsigned)sDesbordes, sCuantos, (unsigned)sCongelados,
             (unsigned)sMsCongelado, (unsigned)sAudQuitados);
+   AudioEstad a;
+   OSLockMutex(&sCola);
+   a = sExtra.audio;
+   OSUnlockMutex(&sCola);
+   plat_log("audio: %s | paq %u, perdidos %u (inventados %u, FEC %u), tarde %u, errores %u, sin audio %u, "
+            "recortado %u ms, ajuste de reloj %d, colchon %u ms, opus %u us por cuadro | controles: version %d, "
+            "%u informes (%u esperaron), %u vibraciones",
+            a.activo ? "tocando" : "callado", (unsigned)a.paquetes, (unsigned)a.perdidos, (unsigned)a.ocultados,
+            (unsigned)a.fec, (unsigned)a.tarde, (unsigned)a.errores, (unsigned)a.vacios, (unsigned)a.recortesMs,
+            (int)a.ajuste, (unsigned)a.profundidadMs, (unsigned)a.decodificarUs, sExtra.version,
+            (unsigned)sExtra.informes, (unsigned)sExtra.saltados, (unsigned)sExtra.vibraciones);
    sBytesAntes = s.bytesVideo;
    sCuadrosAntes = s.cuadros;
    sTAntes = ahora;
@@ -242,10 +496,21 @@ static int hilo(int argc, void *argv)
    sInicio = sUltimoInforme = sTAntes = plat_ms();
    sBytesAntes = 0;
    sCuadrosAntes = 0;
+   audio_iniciar(); // en este hilo: audio_rtp llega desde pc_paso
    while (!sSalir) {
       tomar_pendientes();
       int e = pc_paso(sPc, 2);
+      audio_paso();
       uint64_t ahora = plat_ms();
+      if (ahora - sUltimoAudio >= 1000) {
+         // los numeros del audio, cada segundo (audio_estad saca promedios desde la llamada anterior)
+         AudioEstad a;
+         audio_estad(&a);
+         OSLockMutex(&sCola);
+         sExtra.audio = a;
+         OSUnlockMutex(&sCola);
+         sUltimoAudio = ahora;
+      }
       if (e == PC_FALLO || e == PC_CERRADA) {
          char m[160];
          snprintf(m, sizeof(m), T("Se perdió la conexión: %s"), pc_motivo(sPc)[0] ? pc_motivo(sPc) : pc_estado_texto(e));
@@ -253,6 +518,7 @@ static int hilo(int argc, void *argv)
       }
       if (sEstado == ST_TERMINO) {
          // se queda vivo (sin hacer nada) hasta que el hilo de red llame stream_terminar
+         audio_terminar();
          OSSleepTicks(OSMillisecondsToTicks(20));
          continue;
       }
@@ -262,6 +528,12 @@ static int hilo(int argc, void *argv)
                   pc_estado_texto(e));
          terminar_con(m);
          continue;
+      }
+      if (e == PC_LISTA) {
+         mandar_entrada(ahora);
+         if (sExtra.version) {
+            mandar_eventos(ahora);
+         }
       }
       OSLockMutex(&sCola);
       int delDecodificador = sPedirClave;
@@ -284,6 +556,7 @@ static int hilo(int argc, void *argv)
          informe(ahora);
       }
    }
+   audio_terminar();
    return 0;
 }
 
@@ -304,23 +577,34 @@ int stream_crear(const char *oferta, const PcOpciones *op, char *respuesta, int 
    memset(sAlEncolar, 0, sizeof(sAlEncolar));
    sUltimaClave = 0;
    sMotivo[0] = 0;
+   sCanalesMs = sCanalesUs = sUltimoLatido = sUltimoMando = sUltimoAudio = 0;
+   sMandoEnviado = sCambiosAnotados = sDesconocidos = sControlAntes = 0;
+   sMsgControl = sMsgOtros = 0;
    OSLockMutex(&sCola);
    sIni = sCuantos = sTomada = 0;
    sEsperarClave = 1; // hasta el primer IDR
    sPedirClave = 0;
    sDesbordes = 0;
    sNumPendientes = 0;
+   memset(&sMando, 0, sizeof(sMando));
+   sMandoVersion = 1; // distinto de sMandoEnviado: el primer estado (todo suelto) sale en cuanto se pueda
+   memset(&sVib, 0, sizeof(sVib));
+   sVibNueva = 0;
+   memset(&sExtra, 0, sizeof(sExtra));
+   sEvIni = sEvN = 0;
+   sMovX = sMovY = 0;
+   sUltimoMover = sPausaHasta = 0;
    OSUnlockMutex(&sCola);
 
    // Los canales que abre el cliente web (el servidor abre control_channel y remote_trace_channel). El de entrada
-   // parcialmente confiable se anuncia como tal (300 ms, lo que pide NVIDIA si la oferta no dice otra cosa); lo que
-   // se mande por el ira confiable (fase 3).
+   // parcialmente confiable se anuncia como tal (300 ms, lo que pide NVIDIA si la oferta no dice otra cosa), pero el
+   // control va por el confiable, como en Kasumi.
    const char *umbral = strstr(oferta, "a=ri.partialReliableThresholdMs:");
    uint32_t ms = umbral ? (uint32_t)strtoul(umbral + 32, NULL, 0) : 0;
-   PcCanal canales[] = {{"input_channel_v1", "", 0, PC_CANAL_CONFIABLE, 0},
+   PcCanal canales[] = {{CANAL_ENTRADA, "", 0, PC_CANAL_CONFIABLE, 0},
                         {"input_channel_partially_reliable", "", 2, PC_CANAL_PARCIAL_TIEMPO_D,
                          ms > 0 && ms <= 5000 ? ms : 300}};
-   PcEventos ev = {.video = en_video, .mensaje = en_mensaje, .canales = en_canales};
+   PcEventos ev = {.video = en_video, .audio = en_audio, .mensaje = en_mensaje, .canales = en_canales};
    sPc = pc_crear(&ev, canales, 2);
    if (!sPc) {
       return -1;
@@ -417,6 +701,12 @@ void stream_terminar(void)
                "cola, %u congelados de mas de %d ms (%u ms en total)",
                (unsigned)s.cuadros, (unsigned)s.tirados, (unsigned)s.nacks, (unsigned)s.rtx, (unsigned)s.plis,
                (unsigned)s.twcc, (unsigned)sDesbordes, (unsigned)sCongelados, CONGELADO_MS, (unsigned)sMsCongelado);
+      plat_log("stream: fin: audio %u paquetes (%u perdidos); controles version %d, %u informes (%u esperaron), %u "
+               "vibraciones, %u mensajes desconocidos por %s; %u teclas, %u clics, %u movimientos del raton",
+               (unsigned)sExtra.audio.paquetes, (unsigned)sExtra.audio.perdidos, sExtra.version,
+               (unsigned)sExtra.informes, (unsigned)sExtra.saltados, (unsigned)sExtra.vibraciones,
+               (unsigned)sDesconocidos, CANAL_ENTRADA, (unsigned)sExtra.teclas, (unsigned)sExtra.clics,
+               (unsigned)sExtra.movimientos);
       pc_destruir(pc);
    }
    sEstado = ST_NADA;
@@ -481,5 +771,79 @@ void stream_pedir_clave(void)
    sCuantos = sTomada;
    sEsperarClave = 1;
    sPedirClave = 1;
+   OSUnlockMutex(&sCola);
+}
+
+void stream_mando(const EnMando *m)
+{
+   OSLockMutex(&sCola);
+   if (memcmp(&sMando, m, sizeof(*m)) != 0) {
+      sMando = *m;
+      sMandoVersion++;
+   }
+   OSUnlockMutex(&sCola);
+}
+
+int stream_tomar_vibracion(StVibracion *v)
+{
+   OSLockMutex(&sCola);
+   int hay = sVibNueva;
+   if (hay) {
+      *v = sVib;
+      sVibNueva = 0;
+   }
+   OSUnlockMutex(&sCola);
+   return hay;
+}
+
+void stream_estad_extra(StEstadExtra *e)
+{
+   OSLockMutex(&sCola);
+   *e = sExtra; // los contadores del hilo de la conexion pueden ir a medio cambiar: solo se muestran
+   OSUnlockMutex(&sCola);
+}
+
+// Lo que se mueva antes de una tecla o un clic sale antes que ellos.
+static void encolar(Evento e)
+{
+   while ((sMovX || sMovY) && sEvN < EVENTOS) {
+      int dx = paso_raton(sMovX);
+      int dy = paso_raton(sMovY);
+      sEventos[(sEvIni + sEvN++) % EVENTOS] =
+         (Evento){.tipo = EV_MOVER, .a = (uint16_t)(int16_t)dx, .b = (uint16_t)(int16_t)dy};
+      sMovX -= dx;
+      sMovY -= dy;
+   }
+   sMovX = sMovY = 0;
+   if (sEvN < EVENTOS) {
+      sEventos[(sEvIni + sEvN++) % EVENTOS] = e;
+   } else {
+      sExtra.eventosPerdidos++;
+   }
+}
+
+void stream_tecla(uint16_t vk, uint16_t scan, uint16_t mods)
+{
+   OSLockMutex(&sCola);
+   encolar((Evento){.tipo = EV_TECLA, .abajo = 1, .a = vk, .b = scan, .c = mods});
+   encolar((Evento){.tipo = EV_TECLA, .abajo = 0, .a = vk, .b = scan, .c = mods});
+   OSUnlockMutex(&sCola);
+}
+
+void stream_raton_boton(int boton, int abajo)
+{
+   OSLockMutex(&sCola);
+   encolar((Evento){.tipo = EV_BOTON, .abajo = (uint8_t)abajo, .a = (uint16_t)boton});
+   OSUnlockMutex(&sCola);
+}
+
+void stream_raton_mover(int dx, int dy)
+{
+   OSLockMutex(&sCola);
+   // con un tope, por si el hilo de la conexion no los esta mandando
+   if (sMovX + dx >= -30000 && sMovX + dx <= 30000 && sMovY + dy >= -30000 && sMovY + dy <= 30000) {
+      sMovX += dx;
+      sMovY += dy;
+   }
    OSUnlockMutex(&sCola);
 }

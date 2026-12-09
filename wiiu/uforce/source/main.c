@@ -1,6 +1,8 @@
 // UForce: GeForce NOW en la Wii U. Inicio de sesion con codigo (y QR) en la pagina de NVIDIA, la biblioteca de la
-// cuenta con sus caratulas, buscador con teclado en pantalla y opciones (idioma, actualizar, cerrar sesion). Fase 2:
-// jugar (la sesion, la fila y el video H.264 en la TV y el GamePad); el sonido y los controles llegan en la fase 3.
+// cuenta con sus caratulas, buscador con teclado en pantalla y opciones (idioma, actualizar, cerrar sesion). Jugar:
+// la sesion, la fila, el video H.264 en la TV y el GamePad y, desde la fase 3, el sonido, los controles (el GamePad y
+// los controles Pro como un mando de Xbox), la vibracion, el raton (la pantalla tactil) y un teclado en pantalla
+// (teclado_juego.c) para escribir en el juego o iniciar sesion en las tiendas.
 //
 // Pantallas en TV y GamePad; el registro va por UDP (tools/udp_log.py de GreenU en la PC). En SD:/wiiu/uforce/ se
 // guardan la sesion (cuenta.json), los ajustes (ajustes.txt), las caratulas (caratulas/) y los pasos del ultimo
@@ -14,7 +16,10 @@
 #include "plat_wiiu.h"
 #include "qrcodegen.h"
 #include "red.h"
+#include "sps.h"
+#include "encuadre.h"
 #include "stream.h"
+#include "teclado_juego.h"
 #include "texto.h"
 
 #include <coreinit/thread.h>
@@ -35,7 +40,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#define VERSION "0.2"
+#define VERSION "0.3"
 #define CARPETA_APP "fs:/vol/external01/wiiu/uforce"
 #define ARCHIVO_SALIDA CARPETA_APP "/salida.txt"
 
@@ -116,7 +121,7 @@ typedef struct
    // partida
    uint64_t jugandoDesde;
    uint64_t salirDesde; // desde cuando se mantienen - y + (0 = no)
-   int verEstad;        // tocar la pantalla del GamePad: numeros de la conexion encima del video
+   int verEstad;        // el boton Numeros del GamePad: numeros de la conexion encima del video
 } Ui;
 
 typedef struct
@@ -132,11 +137,16 @@ typedef struct
    uint64_t ventanaDesde;
    uint64_t bytesAntes;      // bytes de video que habian llegado al empezar la ventana
    float fps, msDecodificar, msMax, mbps;
+   SpsInfo sps;              // el SPS del ultimo IDR (sps.largo = 0: todavia ninguno)
+   uint32_t reinicios;       // veces que se reinicio el decodificador en esta partida
 } Video;
 
 static GfnInfo sInfo;
 static Ui sUi;
 static Video sVideo;
+static int sDrc; // la pantalla que se esta dibujando (1 = GamePad)
+
+static void botones_tactiles(void);
 
 static void avisar(const char *msg, uint32_t ms)
 {
@@ -151,6 +161,49 @@ static void avisar(const char *msg, uint32_t ms)
 // DECODIFICAR_MAX_MS por vuelta, para alcanzar al presente (stream.c guarda hasta 24 cuadros).
 #define DECODIFICAR_MAX_MS 100
 
+static void sps_texto(const SpsInfo *s, char *t, int n)
+{
+   snprintf(t, (size_t)n, "%dx%d, perfil %d, nivel %d.%d, %d cuadros de referencia", s->ancho, s->alto, s->perfil,
+            s->nivel / 10, s->nivel % 10, s->refs);
+}
+
+// Cierra y vuelve a abrir el decodificador, dejando en pantalla el ultimo cuadro. 0 si funciono.
+static int reiniciar_decodificador(void)
+{
+   char info[96];
+   sVideo.reinicios++;
+   if (dec_reiniciar(info, sizeof(info)) != 0) {
+      WHBLogPrintf("video: no se pudo reiniciar el decodificador: %s", info);
+      sVideo.cuadro = NULL; // la memoria de los cuadros ya no existe
+      avisar(T("El decodificador de video de la consola no abrió (ver el registro)"), 4000);
+      return -1;
+   }
+   return 0;
+}
+
+// En cada IDR: si el SPS cambio (el servidor cambia el tamano del video cuando la red va mal, por ejemplo), el
+// decodificador de la Wii U no sigue con el nuevo sin reiniciarse: falla con todos los cuadros, claves incluidos.
+static void revisar_sps(const StCuadro *c)
+{
+   SpsInfo n;
+   int r = sps_buscar(c->datos, (uint32_t)c->largo, &n);
+   if (r == 0) {
+      return;
+   }
+   char t[2][120];
+   sps_texto(&n, t[1], sizeof(t[1]));
+   if (r < 0) {
+      WHBLogPrintf("video: SPS que no se pudo leer (%d bytes)", n.largo);
+   } else if (!sVideo.sps.largo) {
+      WHBLogPrintf("video: SPS %s", t[1]);
+   } else if (sps_distinto(&n, &sVideo.sps)) {
+      sps_texto(&sVideo.sps, t[0], sizeof(t[0]));
+      WHBLogPrintf("video: el SPS cambio (%s -> %s): se reinicia el decodificador", t[0], t[1]);
+      reiniciar_decodificador();
+   }
+   sVideo.sps = n;
+}
+
 static void decodificar(void)
 {
    StCuadro c;
@@ -163,7 +216,34 @@ static void decodificar(void)
    OSTime desde = OSGetTime();
    while (OSGetTime() - desde < (OSTime)OSMillisecondsToTicks(DECODIFICAR_MAX_MS) && stream_tomar_cuadro(&c)) {
       uint64_t t = 0;
+      if (c.clave) {
+         revisar_sps(&c);
+         if (!dec_abierto()) {
+            stream_soltar_cuadro();
+            break;
+         }
+      }
       int32_t r = dec_decode(c.datos, (uint32_t)c.largo, sVideo.ts, &t);
+      if ((r & ~0xFF) != 0 && c.clave) {
+         // un IDR que falla con el mismo SPS: el decodificador se trabo; reiniciado, el mismo IDR se vuelve a intentar
+         // (todos los IDR de GeForce NOW traen su SPS y PPS). En el registro, los 10 primeros y luego 1 de cada 30.
+         int contar = sVideo.reinicios < 10 || sVideo.reinicios % 30 == 0;
+         if (contar) {
+            WHBLogPrintf("video: el decodificador fallo con 0x%X en un IDR (%u bytes): se reinicia (%u) y se reintenta",
+                         (unsigned)r, (unsigned)c.largo, (unsigned)sVideo.reinicios + 1);
+         }
+         if (reiniciar_decodificador() != 0) {
+            stream_soltar_cuadro();
+            break;
+         }
+         uint64_t t2 = 0;
+         r = dec_decode(c.datos, (uint32_t)c.largo, sVideo.ts, &t2);
+         t += t2;
+         if (contar) {
+            WHBLogPrintf("video: el IDR despues de reiniciar: %s (0x%X)", (r & ~0xFF) ? "fallo otra vez" : "bien",
+                         (unsigned)r);
+         }
+      }
       stream_soltar_cuadro();
       sVideo.ts += 1.0 / 60.0;
       sVideo.decodificados++;
@@ -218,7 +298,8 @@ static void video_cerrar(void)
 {
    if (dec_abierto()) {
       dec_close();
-      WHBLogPrint("video: decodificador cerrado");
+      WHBLogPrintf("video: decodificador cerrado (%u reinicios, %u errores)", (unsigned)sVideo.reinicios,
+                   (unsigned)sVideo.errores);
    }
    sVideo.cuadro = NULL;
 }
@@ -235,7 +316,8 @@ static void video_reiniciar(void)
    }
    sVideo.cuadro = NULL;
    sVideo.ts = 0.0;
-   sVideo.decodificados = sVideo.errores = 0;
+   sVideo.decodificados = sVideo.errores = sVideo.reinicios = 0;
+   memset(&sVideo.sps, 0, sizeof(sVideo.sps));
    sVideo.ventanaCuadros = 0;
    sVideo.ventanaDesde = gfn_ahora_ms();
    sVideo.bytesAntes = 0;
@@ -759,9 +841,9 @@ static void pantalla_ficha(void)
       texto_derecha(FICHA_TEXTO + 600, y + 9, 20, GRIS, d);
       y += TIENDA_ALTO;
    }
-   texto_parrafo(FICHA_X + 30, FICHA_Y + FICHA_H - 110, FICHA_W - 60, 22, AMARILLO,
-                 T("Fase 2 de UForce: por ahora solo se ve el juego. El sonido y los controles llegan en la fase "
-                   "3."));
+   texto_parrafo(FICHA_X + 30, FICHA_Y + FICHA_H - 110, FICHA_W - 60, 22, CLARO,
+                 T("En el juego, el GamePad y los controles Pro son un mando de Xbox: el botón de abajo (B) es la A "
+                   "de Xbox. Mantén - y + para salir."));
 }
 
 static void pantalla_teclado(void)
@@ -885,22 +967,28 @@ static void encima_del_video(void)
       texto_centrado(640, 330, 30, CLARO, T("Conectando el video..."));
       puntos(640, 390);
    }
+   tj_dibujar(ahora);
    if (sUi.salirDesde) {
       float p = (float)(ahora - sUi.salirDesde) / (float)SALIR_MS;
       gpu_rect(340, 300, 600, 120, 0x000000, 0.8f);
       texto_centrado(640, 318, 28, BLANCO, T("Saliendo del juego..."));
       gpu_rect(380, 376, 520, 14, PANEL2, 1.0f);
       gpu_rect(380, 376, 520 * (p > 1.0f ? 1.0f : p), 14, ACENTO, 1.0f);
-   } else if (ahora - sUi.jugandoDesde < 6000) {
-      gpu_rect(300, 640, 680, 52, 0x000000, 0.7f);
-      texto_centrado(640, 651, 24, CLARO, T("Mantén - y + para salir del juego"));
+   } else if (ahora - sUi.jugandoDesde < 8000 && !tj_abierto()) {
+      gpu_rect(200, 596, 880, 96, 0x000000, 0.7f);
+      texto_centrado(640, 607, 24, CLARO, T("Mantén - y + para salir del juego"));
+      texto_centrado(640, 649, 22, CLARO, T("La pantalla táctil es un ratón: toca para el clic, deja el dedo quieto "
+                                            "para el clic derecho"));
+   }
+   if (sDrc && sInfo.estado == GFN_JUGANDO) {
+      botones_tactiles();
    }
    if (sUi.verEstad) {
       PcEstad s;
       uint32_t cola, desbordes;
       stream_estad(&s, &cola, &desbordes);
       char l[160];
-      gpu_rect(16, 16, 620, 150, 0x000000, 0.65f);
+      gpu_rect(16, 16, 660, 240, 0x000000, 0.65f);
       snprintf(l, sizeof(l), "%.0f fps   decodificar %.1f ms (máx %.1f)   errores %u", sVideo.fps,
                sVideo.msDecodificar, sVideo.msMax, (unsigned)sVideo.errores);
       texto(28, 24, 20, BLANCO, l);
@@ -913,7 +1001,44 @@ static void encima_del_video(void)
       snprintf(l, sizeof(l), "ida y vuelta %u ms   cola %u   desbordes %u", (unsigned)s.rttMs, (unsigned)cola,
                (unsigned)desbordes);
       texto(28, 114, 20, BLANCO, l);
+      StEstadExtra x;
+      stream_estad_extra(&x);
+      snprintf(l, sizeof(l), "audio %s   paquetes %u   perdidos %u   colchón %u ms",
+               x.audio.activo ? "tocando" : "callado", (unsigned)x.audio.paquetes, (unsigned)x.audio.perdidos,
+               (unsigned)x.audio.profundidadMs);
+      texto(28, 144, 20, BLANCO, l);
+      snprintf(l, sizeof(l), "control v%d   informes %u (esperaron %u)   vibraciones %u", x.version,
+               (unsigned)x.informes, (unsigned)x.saltados, (unsigned)x.vibraciones);
+      texto(28, 174, 20, BLANCO, l);
+      snprintf(l, sizeof(l), "teclas %u   clics %u   movimientos del ratón %u", (unsigned)x.teclas,
+               (unsigned)x.clics, (unsigned)x.movimientos);
+      texto(28, 204, 20, BLANCO, l);
    }
+}
+
+// El video con su proporcion: si no es 16:9 (Crash Bandicoot cambia a 1152x720, que es 16:10), centrado y con barras
+// negras a los lados o arriba y abajo, en vez de estirado. Se dibuja igual en la TV y en el GamePad (los dos 16:9).
+static void video_con_barras(const FrameNV12 *f)
+{
+   static int sAnchoAntes, sAltoAntes;
+   int vw = (int)(f->width - f->cropLeft - f->cropRight);
+   int vh = (int)(f->height - f->cropTop - f->cropBottom);
+   float x, y, w, h;
+   encuadrar(vw, vh, GPU_ANCHO, GPU_ALTO, &x, &y, &w, &h);
+   if (vw != sAnchoAntes || vh != sAltoAntes) {
+      sAnchoAntes = vw;
+      sAltoAntes = vh;
+      if (w < GPU_ANCHO || h < GPU_ALTO) {
+         WHBLogPrintf("video: %dx%d no es 16:9: se dibuja en %.0fx%.0f desde (%.0f, %.0f) con barras negras", vw, vh, w,
+                      h, x, y);
+      } else {
+         WHBLogPrintf("video: %dx%d llena la pantalla", vw, vh);
+      }
+   }
+   if (w < GPU_ANCHO || h < GPU_ALTO) {
+      gpu_rect(0, 0, GPU_ANCHO, GPU_ALTO, 0x000000, 1.0f); // debajo del video: lo que quede a la vista son las barras
+   }
+   gpu_video(f, x, y, w, h);
 }
 
 static void dibujar(void)
@@ -922,7 +1047,7 @@ static void dibujar(void)
    int conVideo = sVideo.cuadro && stream_estado(NULL, 0) == ST_JUGANDO;
    if (sInfo.estado == GFN_JUGANDO || (sInfo.estado == GFN_PREPARANDO && conVideo)) {
       if (sVideo.cuadro) {
-         gpu_video(sVideo.cuadro, 0, 0, GPU_ANCHO, GPU_ALTO);
+         video_con_barras(sVideo.cuadro);
       }
       encima_del_video();
       if (gfn_ahora_ms() < sUi.avisoHasta) {
@@ -990,7 +1115,8 @@ static void dibujar(void)
 // ---------------------------------------------------------------- controles Pro
 
 // Los controles Pro de Wii U (hasta 4) hacen lo mismo que el GamePad: sus botones se juntan con los del GamePad
-// (tienen los mismos nombres y lugares). La pantalla tactil es solo del GamePad.
+// (tienen los mismos nombres y lugares) y en el juego cuenta la palanca que mas se mueva. La pantalla tactil es solo
+// del GamePad.
 #define MANDOS_PRO 4
 
 static struct
@@ -998,6 +1124,7 @@ static struct
    int conectado;
    uint32_t hold;      // botones (WPAD_PRO_*)
    KPADVec2D izq, der; // palancas, de -1 a 1
+   int motor;          // el motor esta prendido
 } sPro[MANDOS_PRO];
 
 static const struct
@@ -1044,6 +1171,11 @@ static void mandos_pro_leer(void)
    }
 }
 
+static float magnitud(float x, float y)
+{
+   return x * x + y * y;
+}
+
 // Junta los controles Pro con lo que se leyo del GamePad, como si fueran un solo control.
 static void juntar_pro(VPADStatus *st)
 {
@@ -1059,7 +1191,7 @@ static void juntar_pro(VPADStatus *st)
          }
       }
       // la palanca izquierda tambien mueve por los menus, como la del GamePad
-      const KPADVec2D *iz = &sPro[c].izq;
+      const KPADVec2D *iz = &sPro[c].izq, *de = &sPro[c].der;
       if (iz->y > 0.5f) {
          hold |= VPAD_STICK_L_EMULATION_UP;
       } else if (iz->y < -0.5f) {
@@ -1070,11 +1202,44 @@ static void juntar_pro(VPADStatus *st)
       } else if (iz->x > 0.5f) {
          hold |= VPAD_STICK_L_EMULATION_RIGHT;
       }
+      if (magnitud(iz->x, iz->y) > magnitud(st->leftStick.x, st->leftStick.y)) {
+         st->leftStick.x = iz->x;
+         st->leftStick.y = iz->y;
+      }
+      if (magnitud(de->x, de->y) > magnitud(st->rightStick.x, st->rightStick.y)) {
+         st->rightStick.x = de->x;
+         st->rightStick.y = de->y;
+      }
    }
    st->hold |= hold;
    st->trigger |= hold & ~antes;
    st->release |= antes & ~hold;
    antes = hold;
+}
+
+// El motor del control Pro solo prende o apaga: la fuerza se imita prendiendolo de 1 a 4 de cada 4 cuadros.
+static void vibrar_pro(int activo, float fuerza)
+{
+   static uint32_t cuadro;
+   cuadro++;
+   int encendidos = 1 + (int)(fuerza * 3.0f + 0.5f);
+   int prendido = activo && (int)(cuadro % 4) < encendidos;
+   for (int c = 0; c < MANDOS_PRO; c++) {
+      if (sPro[c].conectado && sPro[c].motor != prendido) {
+         WPADControlMotor((WPADChan)c, prendido);
+         sPro[c].motor = prendido;
+      }
+   }
+}
+
+static void mandos_pro_parar(void)
+{
+   for (int c = 0; c < MANDOS_PRO; c++) {
+      if (sPro[c].motor) {
+         WPADControlMotor((WPADChan)c, FALSE);
+         sPro[c].motor = 0;
+      }
+   }
 }
 
 // ---------------------------------------------------------------- botones
@@ -1157,11 +1322,187 @@ static void jugar(void)
    gfn_jugar(sUi.vis[sUi.sel], sUi.fichaVar);
 }
 
-// Durante la partida (fase 2 = solo video): mantener - y + para salir; tocar la pantalla del GamePad muestra u
-// oculta los numeros de la conexion. Los controles le llegan al juego en la fase 3.
+static int16_t eje(float v)
+{
+   if (v > 1.0f) {
+      v = 1.0f;
+   } else if (v < -1.0f) {
+      v = -1.0f;
+   }
+   return (int16_t)(v * 32767.0f);
+}
+
+// El GamePad (con los controles Pro ya juntados) como mando de Xbox, por posicion, como en GreenU: el boton de abajo
+// (B en la Wii U) es la A de Xbox, el de la derecha (A) es la B, el de la izquierda (Y) es la X y el de arriba (X)
+// es la Y. + es Menu, - es Vista y ZL/ZR son los gatillos (todo o nada: en la Wii U no son analogicos).
+static void mando_xbox(const VPADStatus *st, EnMando *m)
+{
+   static const struct
+   {
+      uint32_t wiiu;
+      uint16_t xbox;
+   } tabla[] = {
+      {VPAD_BUTTON_B, EN_A},          {VPAD_BUTTON_A, EN_B},          {VPAD_BUTTON_Y, EN_X},
+      {VPAD_BUTTON_X, EN_Y},          {VPAD_BUTTON_L, EN_LB},         {VPAD_BUTTON_R, EN_RB},
+      {VPAD_BUTTON_UP, EN_ARRIBA},    {VPAD_BUTTON_DOWN, EN_ABAJO},   {VPAD_BUTTON_LEFT, EN_IZQUIERDA},
+      {VPAD_BUTTON_RIGHT, EN_DERECHA}, {VPAD_BUTTON_PLUS, EN_MENU},   {VPAD_BUTTON_MINUS, EN_VISTA},
+      {VPAD_BUTTON_STICK_L, EN_LS},   {VPAD_BUTTON_STICK_R, EN_RS},
+   };
+   memset(m, 0, sizeof(*m));
+   for (unsigned i = 0; i < sizeof(tabla) / sizeof(tabla[0]); i++) {
+      if (st->hold & tabla[i].wiiu) {
+         m->botones |= tabla[i].xbox;
+      }
+   }
+   m->lt = (st->hold & VPAD_BUTTON_ZL) ? 255 : 0;
+   m->rt = (st->hold & VPAD_BUTTON_ZR) ? 255 : 0;
+   m->lx = eje(st->leftStick.x);
+   m->ly = eje(st->leftStick.y);
+   m->rx = eje(st->rightStick.x);
+   m->ry = eje(st->rightStick.y);
+}
+
+// Durante la partida los controles van al juego; mantener - y + sale (esa combinacion no le llega al juego) y tocar
+// la pantalla del GamePad muestra u oculta los numeros de la conexion.
+// ---------------------------------------------------------------- el raton y el teclado del juego
+
+// La pantalla del GamePad es un panel tactil como el de una laptop: el dedo mueve el puntero (relativo: no importa
+// donde se toque), tocar y soltar sin moverlo es el clic izquierdo y dejar el dedo quieto un momento, el derecho.
+// Arriba a la derecha (solo en el GamePad) estan los botones que abren el teclado y los numeros de la conexion.
+#define RATON_GANANCIA 1.5f  // pixeles del juego por pixel de la pantalla (de 1280x720)
+#define RATON_QUIETO 12.0f   // lo que el dedo puede temblar en un toque sin que cuente como movimiento
+#define RATON_DERECHO_MS 650 // dedo quieto este tiempo: clic derecho
+#define BOTON_W 160.0f
+#define BOTON_H 54.0f
+#define BOTON_Y 12.0f
+#define BOTON_X(i) (GPU_ANCHO - 12.0f - (float)(2 - (i)) * BOTON_W - (float)(1 - (i)) * 10.0f) // 0 teclado, 1 numeros
+
+static struct
+{
+   int activo;   // hay un dedo en la pantalla
+   int ocupado;  // el toque empezo en un boton o en el teclado: no mueve el raton hasta soltar
+   int moviendo; // ya se movio mas de RATON_QUIETO
+   int derecho;  // ya hizo el clic derecho
+   float x0, y0, x, y, restoX, restoY;
+   uint64_t desde;
+} sRaton;
+
+static uint32_t sTapados; // botones que se usaron en el teclado: no le llegan al juego hasta soltarlos
+
+static int boton_tactil_en(float x, float y)
+{
+   for (int i = 0; i < 2; i++) {
+      if (x >= BOTON_X(i) && x < BOTON_X(i) + BOTON_W && y >= BOTON_Y && y < BOTON_Y + BOTON_H) {
+         return i;
+      }
+   }
+   return -1;
+}
+
+static void botones_tactiles(void)
+{
+   static const char *NOMBRES[2] = {"Teclado", "Números"};
+   for (int i = 0; i < 2; i++) {
+      int prendido = i == 0 ? tj_abierto() : sUi.verEstad;
+      gpu_rect(BOTON_X(i), BOTON_Y, BOTON_W, BOTON_H, prendido ? ACENTO : 0x000000, prendido ? 0.85f : 0.45f);
+      texto_centrado(BOTON_X(i) + BOTON_W * 0.5f, BOTON_Y + (BOTON_H - texto_alto_linea(22)) * 0.5f, 22,
+                     prendido ? BLANCO : CLARO, T(NOMBRES[i]));
+   }
+}
+
+static void raton_soltar_todo(void)
+{
+   memset(&sRaton, 0, sizeof(sRaton));
+}
+
+static void raton_tactil(const VPADStatus *st, uint64_t ahora)
+{
+   if (!st->tpNormal.touched) {
+      if (sRaton.activo && !sRaton.ocupado && !sRaton.moviendo && !sRaton.derecho) {
+         stream_raton_boton(EN_RATON_IZQ, 1);
+         stream_raton_boton(EN_RATON_IZQ, 0);
+      }
+      sRaton.activo = 0;
+      return;
+   }
+   VPADTouchData p;
+   VPADGetTPCalibratedPointEx(VPAD_CHAN_0, VPAD_TP_1280X720, &p, &st->tpNormal);
+   if (p.validity != VPAD_VALID) {
+      return; // una muestra mala en medio del toque: se espera la siguiente
+   }
+   float x = (float)p.x, y = (float)p.y;
+   if (!sRaton.activo) {
+      raton_soltar_todo();
+      sRaton.activo = 1;
+      sRaton.desde = ahora;
+      sRaton.x0 = sRaton.x = x;
+      sRaton.y0 = sRaton.y = y;
+      int b = boton_tactil_en(x, y);
+      if (b == 0) {
+         if (tj_abierto()) {
+            tj_cerrar();
+         } else {
+            tj_abrir();
+         }
+         sRaton.ocupado = 1;
+      } else if (b == 1) {
+         sUi.verEstad = !sUi.verEstad;
+         sRaton.ocupado = 1;
+      } else if (tj_tocar(x, y, ahora)) {
+         sRaton.ocupado = 1;
+      }
+      return;
+   }
+   if (sRaton.ocupado) {
+      return;
+   }
+   if (!sRaton.moviendo) {
+      if (fabsf(x - sRaton.x0) + fabsf(y - sRaton.y0) <= RATON_QUIETO) {
+         if (!sRaton.derecho && ahora - sRaton.desde >= RATON_DERECHO_MS) {
+            sRaton.derecho = 1;
+            stream_raton_boton(EN_RATON_DER, 1);
+            stream_raton_boton(EN_RATON_DER, 0);
+         }
+         return;
+      }
+      sRaton.moviendo = 1; // y el movimiento cuenta desde donde empezo el toque
+   }
+   float dx = (x - sRaton.x) * RATON_GANANCIA + sRaton.restoX;
+   float dy = (y - sRaton.y) * RATON_GANANCIA + sRaton.restoY;
+   sRaton.x = x;
+   sRaton.y = y;
+   int ix = (int)dx, iy = (int)dy;
+   sRaton.restoX = dx - (float)ix;
+   sRaton.restoY = dy - (float)iy;
+   if (ix || iy) {
+      stream_raton_mover(ix, iy);
+   }
+}
+
 static void botones_juego(const VPADStatus *st, uint64_t ahora)
 {
    const uint32_t SALIR = VPAD_BUTTON_MINUS | VPAD_BUTTON_PLUS;
+   raton_tactil(st, ahora);
+   sUi.tocando = st->tpNormal.touched != 0; // para que al volver a la lista un toque que sigue no cuente como nuevo
+   // con el teclado abierto los botones son del teclado y al juego le llega el control suelto
+   VPADStatus c = *st;
+   if (tj_abierto()) {
+      int d = direcciones(st, ahora);
+      tj_botones(st->trigger, d & DIR_ARRIBA, d & DIR_ABAJO, d & DIR_IZQ, d & DIR_DER, ahora);
+      sTapados = st->hold;
+   } else {
+      sTapados &= st->hold;
+   }
+   c.hold &= ~sTapados;
+   EnMando m;
+   mando_xbox(&c, &m);
+   if ((st->hold & SALIR) == SALIR) {
+      m.botones &= (uint16_t)~(EN_MENU | EN_VISTA);
+   }
+   if (tj_abierto()) {
+      memset(&m, 0, sizeof(m));
+   }
+   stream_mando(&m);
    if ((st->hold & SALIR) == SALIR) {
       if (!sUi.salirDesde) {
          sUi.salirDesde = ahora;
@@ -1173,11 +1514,78 @@ static void botones_juego(const VPADStatus *st, uint64_t ahora)
    } else {
       sUi.salirDesde = 0;
    }
-   int toca = st->tpNormal.touched != 0;
-   if (toca && !sUi.tocando) {
-      sUi.verEstad = !sUi.verEstad;
+}
+
+// ---------------------------------------------------------------- vibracion
+
+// El juego manda la fuerza de los dos motores del mando de Xbox y vibra hasta la siguiente orden
+// (stream_tomar_vibracion). El GamePad tiene un solo motor que solo prende o apaga, con un patron de hasta 120 bits a
+// 120 Hz (VPADControlMotor, 1 s): la fuerza se imita con la proporcion de bits prendidos y el patron se vuelve a
+// mandar antes de que se acabe. Por si la orden de parar nunca llega, nada vibra mas de VIBRAR_MAX_MS seguidos.
+#define VIBRAR_MAX_MS 20000
+
+static struct
+{
+   uint64_t hasta, siguiente; // 0 = quieto
+   float fuerza;              // 0..1
+} sVib;
+
+static void vibracion_parar(void)
+{
+   if (sVib.hasta) {
+      VPADStopMotor(VPAD_CHAN_0);
+      sVib.hasta = 0;
    }
-   sUi.tocando = toca;
+}
+
+static void vibrar_gamepad(uint64_t ahora, int jugando)
+{
+   if (!jugando) {
+      vibracion_parar();
+      return;
+   }
+   StVibracion v;
+   if (stream_tomar_vibracion(&v)) {
+      float f = (float)(v.fuerte > v.debil ? v.fuerte : v.debil) / 65535.0f;
+      if (f < 0.02f) {
+         vibracion_parar();
+      } else {
+         sVib.fuerza = f;
+         sVib.hasta = ahora + VIBRAR_MAX_MS;
+         sVib.siguiente = ahora;
+      }
+   }
+   if (!sVib.hasta) {
+      return;
+   }
+   if (ahora >= sVib.hasta) {
+      vibracion_parar();
+      return;
+   }
+   if (ahora >= sVib.siguiente) {
+      uint64_t resto = sVib.hasta - ahora;
+      int bits = (int)(resto * 120 / 1000);
+      bits = bits < 1 ? 1 : bits > 120 ? 120 : bits;
+      // de 30 % (lo minimo que se siente) a 100 % de bits prendidos, repartidos parejo
+      float proporcion = 0.3f + 0.7f * sVib.fuerza, acumulado = 0.0f;
+      uint8_t patron[15] = {0};
+      for (int i = 0; i < bits; i++) {
+         acumulado += proporcion;
+         if (acumulado >= 1.0f) {
+            acumulado -= 1.0f;
+            patron[i / 8] |= (uint8_t)(0x80 >> (i % 8));
+         }
+      }
+      VPADControlMotor(VPAD_CHAN_0, patron, (uint8_t)bits);
+      sVib.siguiente = ahora + 500;
+   }
+}
+
+// Lo que pide el juego vibra en el GamePad y en los controles Pro a la vez.
+static void vibrar(uint64_t ahora, int jugando)
+{
+   vibrar_gamepad(ahora, jugando);
+   vibrar_pro(sVib.hasta != 0, sVib.fuerza);
 }
 
 static void cambiar_idioma(int d)
@@ -1490,6 +1898,11 @@ static uint32_t al_fondo(void *ctx)
 {
    (void)ctx;
    sFrente = 0;
+   vibracion_parar();
+   mandos_pro_parar();
+   EnMando suelto = {0};
+   stream_mando(&suelto); // en el menu HOME no se leen los controles: que el juego no se quede con algo apretado
+   raton_soltar_todo();   // un dedo que estaba en la pantalla no hace clic al volver
    salida("menu HOME (segundo plano)");
    return 0;
 }
@@ -1600,6 +2013,7 @@ int main(int argc, char **argv)
          if (sInfo.estado == GFN_PREPARANDO && ultimoEstado != GFN_JUGANDO) {
             sVideo.reiniciar = 1; // (abajo, solo con la app al frente)
             sUi.verEstad = 0;
+            tj_cerrar();
          }
          if (sInfo.estado == GFN_JUGANDO) {
             sUi.jugandoDesde = gfn_ahora_ms();
@@ -1629,6 +2043,7 @@ int main(int argc, char **argv)
          video_cerrar(); // termino la partida
       }
       botones();
+      vibrar(gfn_ahora_ms(), sInfo.estado == GFN_JUGANDO);
       if (enPartida) {
          decodificar();
       }
@@ -1641,6 +2056,7 @@ int main(int argc, char **argv)
       texto_cuadro();
       caratulas_cuadro();
       for (int drc = 0; drc < 2; drc++) {
+         sDrc = drc;
          gpu_pantalla_empezar(drc, FONDO);
          dibujar();
          gpu_pantalla_terminar(drc);
@@ -1652,6 +2068,8 @@ int main(int argc, char **argv)
    // Cerrar desde el menu HOME o al apagar: WHBProcIsRunning ya llamo a ProcUIShutdown y la app tiene que terminar
    // sola. Nada aqui puede esperar sin limite (la consola se quedaria en "cargando" para siempre).
    salida_empezar();
+   vibracion_parar();
+   mandos_pro_parar();
    salida("cerrando (estado %d, memoria de la red %s)", (int)sInfo.estado, plat_wiiu_memoria_red_estado());
    caratulas_avisar_salida(); // que vaya parando mientras se cierra lo de la red
    int redOk = gfn_terminar() == 0; // si se estaba jugando, cierra la sesion en la nube (hasta 3 s)

@@ -10,6 +10,9 @@ conecta a nada fuera de esta PC.
 - streamer (aiortc): manda la captura real de GeForce NOW (con el AUD al final de cada cuadro), tira el 2 % de los
   paquetes de video para que se pidan por NACK y lleguen por RTX, y lleva el numero transport-cc de cada paquete para
   revisar la retroalimentacion que manda la app (el formato, que lo que dice que llego si se mando y las horas)
+- fase 3: el sonido (Opus estereo: 440 Hz a la izquierda y 880 Hz a la derecha, que la app graba en un WAV), el
+  saludo por input_channel_v1 (0e 02 03 00) y lo que la app manda por ahi (latidos y el estado del control, version 3,
+  con la secuencia de prueba de prueba_partida.c) y ordenes de vibracion en las formas que se conocen
 
   python -I tools/pc/probar_fase2.py [VIDEO.h264]        (antes: bash tools/pc/build.sh)
 """
@@ -18,6 +21,7 @@ import base64
 import glob
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -29,6 +33,7 @@ import sys
 import tempfile
 import threading
 import time
+import wave
 from fractions import Fraction
 from http.server import ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
@@ -53,8 +58,26 @@ URI_TWCC = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensio
 
 # aiortc guarda solo 128 paquetes para reenviar; libwebrtc (el servidor) miles
 rtcrtpsender.RTP_HISTORY_SIZE = 4096
-# el streamer ofrece transport-cc en el video, como NVIDIA
+# el streamer ofrece transport-cc en el video y en el sonido, como NVIDIA
 aicodecs.HEADER_EXTENSIONS["video"].append(RTCRtpHeaderExtensionParameters(id=5, uri=URI_TWCC))
+aicodecs.HEADER_EXTENSIONS["audio"].append(RTCRtpHeaderExtensionParameters(id=5, uri=URI_TWCC))
+
+# input_channel_v1 (ver wiiu/uforce/source/entrada.h)
+SALUDO = bytes.fromhex("0e020300")
+LATIDO = bytes.fromhex("02000000")
+SALUDO_TRAS = 0.3   # el saludo sale un poco despues de abrir el canal: antes la app no debe mandar nada
+# (mensaje, (motor grande, motor chico) que la app debe entregar, o None si no es vibracion)
+VIBRACIONES = [
+    (bytes.fromhex("0b01" "0100" "0600" "0000" "3412" "7856"), (0x5678, 0x1234)),
+    (bytes.fromhex("24010203"), None),
+    (bytes.fromhex("22" "0b010000" "0100" "0600" "0000" "ffff" "0080"), (0x8000, 0xFFFF)),
+    (bytes.fromhex("22" "11000000" "06" "0000" "05" "00" "0000" "40" "c0"), (0xC000, 0x4000)),
+    (bytes.fromhex("0100" "0600" "0000" "0000" "0000"), (0, 0)),
+]
+# la secuencia de mando_de_prueba (prueba_partida.c): botones, LT, RT, lx, ly, rx, ry
+MANDO_1 = (0x1000, 0, 255, 16000, -8000, 0, 0)
+MANDO_2 = (0x2000 | 0x8000 | 0x0001, 255, 0, 0, 0, -12000, 20000)
+SUELTO = (0, 0, 0, 0, 0, 0, 0)
 
 
 def lan_ip():
@@ -80,7 +103,8 @@ def nuevo_caso(caso):
     VIO.update(posts=[], gets_lista=0, polls=0, puts=[], deletes=[], cid=set(), ws=0, ws_t0=None, acks=set(),
                pong=False, hb=0, peer_info_v2=None, respuesta=None, nvst=None, cand_cliente=[], canales=[],
                remb=[], twcc=[], tw_enviados={}, tw_seq=0, tirados=set(), rtx_salidos=0, pt_video=None,
-               ssrc_video=None, problemas=[], fin_ws=None, oferta=None)
+               ssrc_video=None, problemas=[], fin_ws=None, oferta=None, entrada=[], entrada_otros=[],
+               t_saludo=None)
 
 
 def mal(que):
@@ -376,6 +400,43 @@ class Pista(MediaStreamTrack):
         return p
 
 
+class PistaAudio(MediaStreamTrack):
+    """El sonido del juego: 440 Hz a la izquierda y 880 Hz a la derecha, en cuadros de 20 ms."""
+    kind = "audio"
+    UN_SEGUNDO = b"".join(struct.pack("<hh", int(8000 * math.sin(2 * math.pi * 440 * k / 48000)),
+                                      int(8000 * math.sin(2 * math.pi * 880 * k / 48000))) for k in range(48000))
+
+    def __init__(self):
+        super().__init__()
+        self.i, self.t0 = 0, None
+
+    async def recv(self):
+        self.t0 = self.t0 or time.time()
+        espera = self.t0 + self.i * 0.02 - time.time()
+        if espera > 0:
+            await asyncio.sleep(espera)
+        k = (self.i % 50) * 960 * 4
+        f = av.AudioFrame(format="s16", layout="stereo", samples=960)
+        f.planes[0].update(self.UN_SEGUNDO[k:k + 960 * 4])
+        f.sample_rate = 48000
+        f.pts, f.time_base = self.i * 960, Fraction(1, 48000)
+        self.i += 1
+        return f
+
+
+async def entrada_falsa(ch):
+    """input_channel_v1 del lado del servidor: el saludo y, a los 3 s, las ordenes de vibracion."""
+    await asyncio.sleep(SALUDO_TRAS)
+    VIO["t_saludo"] = time.monotonic()
+    ch.send(SALUDO)
+    await asyncio.sleep(3.0)
+    for m, _ in VIBRACIONES:
+        if ch.readyState != "open":
+            return
+        ch.send(m)
+        await asyncio.sleep(0.3)
+
+
 def al_estilo_nvidia(sdp):
     """ice/fingerprint/setup a nivel de sesion, c=0.0.0.0, m= con el puerto 47998, sin candidatos (llegan aparte) y
     H.264 anunciado como High (640c1f). Devuelve la oferta, los perfiles originales y los candidatos."""
@@ -470,7 +531,7 @@ async def sesion_ws(reader, writer):
     tareas = []
     if not CASO.get("sin_oferta"):
         pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
-        pc.addTransceiver("audio", direction="sendonly")  # el sonido del juego (fase 3)
+        pc.addTransceiver(PistaAudio(), direction="sendonly")  # el sonido del juego
         emisor = pc.addTrack(Pista(leer_aus(VIDEO)))
         pc.createDataChannel("control_channel")
         pc.addTransceiver("audio", direction="recvonly")  # el microfono: la app lo deja inactivo
@@ -486,6 +547,11 @@ async def sesion_ws(reader, writer):
         @pc.on("datachannel")
         def al_canal(ch):
             VIO["canales"].append((ch.label, ch.id, ch.ordered, ch.maxPacketLifeTime, ch.maxRetransmits))
+            if ch.label == "input_channel_v1":
+                ch.on("message", lambda m: VIO["entrada"].append((time.monotonic(), m)))
+                tareas.append(asyncio.ensure_future(entrada_falsa(ch)))
+            else:
+                ch.on("message", lambda m, etiqueta=ch.label: VIO["entrada_otros"].append((etiqueta, m)))
 
         @pc.on("connectionstatechange")
         def _():
@@ -697,6 +763,184 @@ def revisar_twcc():
         revisar("transport-cc: horas en orden (sin saltos hacia atras)", retrocesos <= 2, str(retrocesos))
 
 
+def leer_mando(m):
+    """Un estado del control de la version 3 (50 bytes) -> (botones, LT, RT, lx, ly, rx, ry, hora), o un texto con
+    lo que tiene mal."""
+    if not isinstance(m, bytes) or len(m) != 50:
+        return f"largo {len(m)}"
+    if m[0] != 0x23 or m[9] != 0x21 or m[10:12] != b"\x00\x26":
+        return f"envoltura {m[:12].hex()}"
+    hora = struct.unpack(">Q", m[1:9])[0]
+    (tipo, l26, num, mapa, l20, bot, lt, rt, lx, ly, rx, ry, z1, k85, z2,
+     hora2) = struct.unpack("<IHHHHHBBhhhhHHHQ", m[12:])
+    if (tipo, l26, num, mapa, l20, z1, k85, z2) != (12, 26, 0, 0x101, 20, 0, 85, 0):
+        return f"cabecera {m[12:24].hex()} {m[36:42].hex()}"
+    if hora2 != hora:
+        return f"horas distintas {hora} {hora2}"
+    return (bot, lt, rt, lx, ly, rx, ry, hora)
+
+
+def leer_evento(m):
+    """Una tecla o el raton de la version 3 -> ("tecla", abajo, vk, mods, scan, hora), ("boton", abajo, boton, hora)
+    o ("mover", dx, dy, hora); None si no es ninguno (puede ser el estado del control), o un texto con lo que tiene
+    mal."""
+    if not isinstance(m, bytes) or len(m) < 12 or m[0] != 0x23:
+        return None
+    hora = struct.unpack(">Q", m[1:9])[0]
+    tipo = struct.unpack("<I", m[10:14])[0] if m[9] == 0x22 else struct.unpack("<I", m[12:16])[0]
+    if m[9] == 0x21 and tipo == 7:
+        if len(m) != 34 or m[10:12] != b"\x00\x16":
+            return f"mover: largo {len(m)} {m[:12].hex()}"
+        dx, dy, z1, z2, hora2 = struct.unpack(">hhHIQ", m[16:])
+        if z1 or z2 or hora2 != hora:
+            return f"mover: {m.hex()}"
+        return ("mover", dx, dy, hora)
+    if m[9] == 0x22 and tipo in (3, 4):
+        if len(m) != 28:
+            return f"tecla: largo {len(m)}"
+        vk, mods, scan, hora2 = struct.unpack(">HHHQ", m[14:])
+        if hora2 != hora:
+            return f"tecla: horas {hora} {hora2}"
+        return ("tecla", int(tipo == 3), vk, mods, scan, hora)
+    if m[9] == 0x22 and tipo in (8, 9):
+        if len(m) != 28:
+            return f"boton: largo {len(m)}"
+        boton, cero, z, hora2 = struct.unpack(">BBIQ", m[14:])
+        if cero or z or hora2 != hora:
+            return f"boton: {m.hex()}"
+        return ("boton", int(tipo == 8), boton, hora)
+    return None
+
+
+# "Ab@1" y Enter: (abajo, codigo virtual, modificadores, scancode), cada una apretada y soltada
+TECLAS = [k for vk, mods, scan in [(0x41, 1, 0x1E), (0x42, 0, 0x30), (0x32, 1, 0x03), (0x31, 0, 0x02),
+                                   (0x0D, 0, 0x1C)] for k in [(1, vk, mods, scan), (0, vk, mods, scan)]]
+
+
+def revisar_teclado_raton(eventos, out, err):
+    teclas = [(t, e[1:5]) for t, e in eventos if e[0] == "tecla"]
+    revisar("teclado: llegan Ab@1 y Enter, cada tecla apretada y soltada, con Shift en la A y la @",
+            [k for _, k in teclas] == TECLAS, str([k for _, k in teclas][:12]))
+    apretadas = [b - a for (a, ka), (b, kb) in zip(teclas, teclas[1:]) if ka[0] == 1 and kb[0] == 0]
+    revisar("teclado: cada tecla queda apretada un momento (unos 40 ms) antes de soltarse",
+            len(apretadas) == 5 and min(apretadas) >= 0.025, str([round(x, 3) for x in apretadas]))
+    botones = [(i, e[1], e[2]) for i, (_, e) in enumerate(eventos) if e[0] == "boton"]
+    revisar("raton: clic izquierdo (apretar y soltar) y luego el derecho",
+            [(a, b) for _, a, b in botones] == [(1, 1), (0, 1), (1, 3), (0, 3)], str(botones))
+    if len(botones) == 4:
+        antes = [e for _, e in eventos[:botones[0][0]] if e[0] == "mover"]
+        entre = [e for _, e in eventos[botones[1][0]:botones[2][0]] if e[0] == "mover"]
+        revisar("raton: antes del clic izquierdo se movio (5000, -30) en total, en pasos de 4096 o menos",
+                (sum(e[1] for e in antes), sum(e[2] for e in antes)) == (5000, -30)
+                and all(abs(e[1]) <= 4096 and abs(e[2]) <= 4096 for e in antes) and len(antes) >= 2,
+                str([e[1:3] for e in antes]))
+        revisar("raton: entre los dos clics se movio (-40, 25)",
+                (sum(e[1] for e in entre), sum(e[2] for e in entre)) == (-40, 25), str([e[1:3] for e in entre]))
+    ex = lineas(out, "EXTRA")
+    num = {k: int(v) for k, v in re.findall(r"(\w+) (-?\d+)", ex[0])} if ex else {}
+    revisar("teclado y raton: la app cuenta 5 teclas y 2 clics, sin eventos perdidos",
+            num.get("teclas") == 5 and num.get("clics") == 2 and num.get("eventos_perdidos") == 0
+            and num.get("movimientos", 0) >= 3, str(ex))
+    revisar("teclado y raton: el registro los anota sin decir que se escribio",
+            "primera tecla del teclado en pantalla" in err and "clic izquierdo del raton" in err
+            and "clic derecho del raton" in err and "primer movimiento del raton" in err and "Ab@1" not in err,
+            "")
+
+
+def revisar_entrada(out, err):
+    msgs = VIO["entrada"]
+    ts = VIO["t_saludo"]
+    latidos = [t for t, m in msgs if m == LATIDO]
+    mandos, raros, eventos, horas = [], [], [], []
+    for t, m in msgs:
+        if m == LATIDO:
+            continue
+        e = leer_evento(m)
+        if e is None:
+            d = leer_mando(m)
+            (raros.append(d) if isinstance(d, str) else mandos.append((t, d)))
+            if not isinstance(d, str):
+                horas.append(d[7])
+        elif isinstance(e, str):
+            raros.append(e)
+        else:
+            eventos.append((t, e))
+            horas.append(e[-1])
+    revisar("controles: la app vio el saludo (version 3)",
+            re.search(r"saludo de los controles por input_channel_v1 a los \d+ ms: version 3", err) is not None, "")
+    revisar("controles: nada antes del saludo", ts and msgs and msgs[0][0] >= ts,
+            f"saludo {ts}, primero {msgs[0][0] if msgs else None}")
+    revisar("controles: todo es latido, estado v3 de 50 bytes, tecla o raton bien armado", mandos and not raros,
+            str(raros[:3]))
+    revisar("controles: la hora de todo lo mandado va en aumento", all(b >= a for a, b in zip(horas, horas[1:])), "")
+    separaciones = [b - a for a, b in zip(latidos, latidos[1:])]
+    revisar("controles: un latido cada 2 s", len(latidos) >= 4 and all(1.8 <= s <= 2.6 for s in separaciones),
+            f"{len(latidos)} latidos, separados {[round(s, 2) for s in separaciones]}")
+    if len(mandos) > 20:
+        t0, t1 = mandos[0][0] + 1, mandos[-1][0] - 1
+        en = sum(1 for t, _ in mandos if t0 <= t <= t1)
+        revisar("controles: el estado se repite unas 60 veces por segundo (cada 16 ms)",
+                t1 > t0 and en / (t1 - t0) >= 45, f"{en / max(t1 - t0, 0.001):.1f} por segundo")
+        horas = [d[7] for _, d in mandos]
+        llegadas = [t for t, _ in mandos]
+        span_hora = (horas[-1] - horas[0]) / 1e6
+        span_llegada = llegadas[-1] - llegadas[0]
+        revisar("controles: la hora va en aumento y cuadra con el reloj",
+                all(b >= a for a, b in zip(horas, horas[1:])) and abs(span_hora - span_llegada) <= 0.1,
+                f"hora {span_hora:.3f} s, llegadas {span_llegada:.3f} s")
+    estados = [d[:7] for _, d in mandos]
+    i1 = estados.index(MANDO_1) if MANDO_1 in estados else -1
+    i2 = estados.index(MANDO_2, i1) if i1 >= 0 and MANDO_2 in estados[i1:] else -1
+    i3 = estados.index(SUELTO, i2) if i2 >= 0 and SUELTO in estados[i2:] else -1
+    revisar("controles: llega la secuencia (A + RT + palanca izq., luego B + Y + arriba + LT + palanca der., luego "
+            "suelto)", i1 >= 0 and i2 > i1 and i3 > i2,
+            f"{i1} {i2} {i3}; distintos: {sorted(set(estados))[:6]}")
+    revisar("controles: nada por el canal parcialmente confiable",
+            not [1 for e, _ in VIO["entrada_otros"] if e == "input_channel_partially_reliable"],
+            str(VIO["entrada_otros"][:3]))
+    esperadas = [f"VIBRACION fuerte {v[0]} | debil {v[1]}" for _, v in VIBRACIONES if v]
+    revisar("vibracion: las cuatro ordenes (tres formas y la de parar) llegan con sus motores",
+            lineas(out, "VIBRACION") == esperadas, f"{lineas(out, 'VIBRACION')} en vez de {esperadas}")
+    revisar("vibracion: lo que no es vibracion se anota y no se entrega",
+            "<- input_channel_v1 (4 bytes, binario) 24 01 02 03" in err, "")
+    revisar_teclado_raton(eventos, out, err)
+
+
+def goertzel(xs, f):
+    w = 2 * math.cos(2 * math.pi * f / 48000)
+    a = b = 0.0
+    for x in xs:
+        a, b = x + w * a - b, a
+    return a * a + b * b - w * a * b
+
+
+def revisar_audio(sd, out):
+    ex = lineas(out, "EXTRA")
+    num = {k: int(v) for k, v in re.findall(r"(\w+) (-?\d+)", ex[0])} if ex else {}
+    revisar("sonido: llegan los paquetes de Opus (50 por segundo), sin perdidos ni errores, y suena",
+            num.get("audio", 0) >= 8 * 45 and num.get("perdidos", 1) == 0 and num.get("errores", 1) == 0
+            and num.get("tocando") == 1, str(ex))
+    ruta = os.path.join(sd, "salida.wav")
+    if not os.path.exists(ruta):
+        revisar("sonido: la app grabo el WAV", False, ruta)
+        return
+    with wave.open(ruta, "rb") as w:
+        n = w.getnframes()
+        datos = w.readframes(n)
+    revisar("sonido: el WAV dura lo que se jugo (mas de 7 s)", n >= 7 * 48000, f"{n / 48000:.1f} s")
+    if n < 4 * 48000:
+        return
+    medio = n // 2
+    xs = struct.unpack(f"<{2 * 24000}h", datos[medio * 4:(medio + 24000) * 4])
+    izq, der = xs[0::2], xs[1::2]
+    rms = (sum(x * x for x in izq) / len(izq)) ** 0.5
+    i440, i880 = goertzel(izq, 440), goertzel(izq, 880)
+    d440, d880 = goertzel(der, 440), goertzel(der, 880)
+    revisar("sonido: 440 Hz a la izquierda y 880 Hz a la derecha (estereo bien puesto)",
+            rms > 1000 and i440 > 20 * i880 and d880 > 20 * d440,
+            f"rms {rms:.0f}, izq 440/880 {i440 / max(i880, 1):.1f}, der 880/440 {d880 / max(d440, 1):.1f}")
+
+
 def main():
     if not os.path.exists(EXE):
         print("falta prueba_partida.exe: corre antes  bash tools/pc/build.sh")
@@ -792,6 +1036,9 @@ def main():
         revisar("PyAV decodifica lo que guardo la app (casi todo, casi sin errores)",
                 dec >= 0.95 * n and errs <= 2, f"{dec} de {n} cuadros, {errs} errores")
         revisar("sin el AUD del final de cada cuadro (NVIDIA lo pone al final)", auds == 0, str(auds))
+        # fase 3
+        revisar_audio(sd, out)
+        revisar_entrada(out, err)
         revisar("al salir: cierra la senalizacion y borra la sesion (DELETE)",
                 VIO["fin_ws"] and VIO["deletes"][-1:] == [SID], f"{VIO['fin_ws']} {VIO['deletes']}")
 

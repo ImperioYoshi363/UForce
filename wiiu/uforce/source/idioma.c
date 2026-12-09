@@ -71,11 +71,14 @@ static const struct
    // ---- main.c: ficha del juego
    {"En tu biblioteca desde:", {"In your library from:", "Na sua biblioteca pela:", "Dans ta bibliothèque via :"}},
    {"ya jugado · ID %s", {"played · ID %s", "já jogado · ID %s", "déjà joué · ID %s"}},
-   {"Fase 2 de UForce: por ahora solo se ve el juego. El sonido y los controles llegan en la fase 3.",
-    {"UForce phase 2: for now you only see the game. Sound and controls come in phase 3.",
-     "Fase 2 do UForce: por enquanto só aparece o jogo. O som e os controles chegam na fase 3.",
-     "Phase 2 d'UForce : pour l'instant on voit seulement le jeu. Le son et les commandes arrivent avec la phase "
-     "3."}},
+   {"En el juego, el GamePad y los controles Pro son un mando de Xbox: el botón de abajo (B) es la A de Xbox. "
+    "Mantén - y + para salir.",
+    {"In the game, the GamePad and Pro Controllers are an Xbox controller: the bottom button (B) is Xbox A. Hold - "
+     "and + to leave.",
+     "No jogo, o GamePad e os controles Pro são um controle de Xbox: o botão de baixo (B) é o A do Xbox. Segure - e "
+     "+ para sair.",
+     "En jeu, le GamePad et les manettes Pro sont une manette Xbox : le bouton du bas (B) est le A de la Xbox. "
+     "Maintiens - et + pour quitter."}},
    {"El decodificador de video de la consola no abrió (ver el registro)",
     {"The console's video decoder did not open (see the log)",
      "O decodificador de vídeo do console não abriu (veja o registro)",
@@ -95,6 +98,18 @@ static const struct
    {"Saliendo del juego...", {"Leaving the game...", "Saindo do jogo...", "Sortie du jeu..."}},
    {"Mantén - y + para salir del juego",
     {"Hold - and + to leave the game", "Segure - e + para sair do jogo", "Maintiens - et + pour quitter le jeu"}},
+   {"La pantalla táctil es un ratón: toca para el clic, deja el dedo quieto para el clic derecho",
+    {"The touch screen is a mouse: tap to click, hold your finger still to right-click",
+     "A tela de toque é um mouse: toque para clicar, deixe o dedo parado para o clique direito",
+     "L'écran tactile est une souris : touche pour cliquer, laisse le doigt immobile pour le clic droit"}},
+   {"Teclado", {"Keyboard", "Teclado", "Clavier"}},
+   {"Números", {"Stats", "Números", "Stats"}},
+   {"Mayús", {"Shift", "Shift", "Maj"}},
+   {"Cerrar", {"Close", "Fechar", "Fermer"}},
+   {"Teclado: B borra · X espacio · Y mayúsculas · + Enter · - cierra",
+    {"Keyboard: B deletes · X space · Y shift · + Enter · - closes",
+     "Teclado: B apaga · X espaço · Y maiúsculas · + Enter · - fecha",
+     "Clavier : B efface · X espace · Y majuscules · + Entrée · - ferme"}},
    {"B: cancelar", {"B: cancel", "B: cancelar", "B : annuler"}},
    {"A: volver", {"A: back", "A: voltar", "A : retour"}},
 
