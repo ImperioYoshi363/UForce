@@ -15,7 +15,7 @@ NVIDIA. Necesitas tu propia cuenta de GeForce NOW (la gratuita sirve).
 | 0 | Herramienta en la PC: capturar el video real de GeForce NOW y probarlo en el reproductor de la consola | lista (8 dic 2026): la Wii U decodifica la captura real a 60 fps, 8.2 ms por cuadro, sin errores |
 | 1 | Inicio de sesión con código (y QR) y biblioteca con carátulas en la Wii U | lista (8 dic 2026): en la consola inició sesión con el código, cargó los 26 juegos de la cuenta con sus 26 carátulas y al volver a abrir renovó la sesión sin código |
 | 2 | Sesión, fila, anuncios, señalización y WebRTC hasta ver video | lista (8 dic 2026): en la consola pasó la fila (del lugar 79, unos 2 min), conectó con el servidor de Texas y mostró Fortnite a 1280x720 y 60 fps, sin paquetes perdidos; al salir con − y + cerró la sesión. En la PC pasa 59/59 contra un NVIDIA falso |
-| 3 | Controles, audio, vibración, teclado y ratón | funciona en la consola (8 dic 2026), menos la vibración: el servidor no la manda. En la PC pasa 80/80 contra un NVIDIA falso |
+| 3 | Controles, audio, vibración, teclado y ratón | funciona en la consola (8 dic 2026), vibración incluida. En la PC pasa 81/81 contra un NVIDIA falso |
 | 4 | Pulido: aviso antes de la hora, reconexión, idiomas | pendiente |
 
 ## Lo que manda GeForce NOW (primera captura real, 8 dic 2026)
@@ -65,9 +65,10 @@ ratón).
 En el juego, el GamePad y los controles Pro son un solo mando de Xbox, por posición como en GreenU: el botón de
 abajo (B) es la A de Xbox, el de la derecha (A) la B, el de la izquierda (Y) la X y el de arriba (X) la Y; L/R son
 LB/RB, ZL/ZR los gatillos (todo o nada), + es Menú y − es Vista. Con los controles Pro cuenta la palanca que más se
-mueva. La app ya sabe mover los motores del GamePad y de los controles Pro (solo prenden o apagan: la fuerza se
-imita prendiéndolos más o menos seguido), pero en la consola todavía no llega ninguna vibración: en Fortnite, Crash
-Bandicoot y Cuphead el servidor no mandó nada por el canal de los controles.
+mueva. Lo que el juego pide vibrar vibra en el GamePad y en los controles Pro (sus motores solo prenden o apagan:
+la fuerza se imita prendiéndolos más o menos seguido). El servidor no manda ninguna vibración hasta que el cliente
+le dice que su control vibra (un mensaje de 6 bytes por el canal de los controles); la app se lo dice en cuanto el
+servidor saluda por ese canal. Probado en la consola con Fortnite.
 
 Para las tiendas y los menús de PC (iniciar sesión en Steam, Epic, Ubisoft...), la pantalla del GamePad es un ratón
 como el panel de una laptop: el dedo mueve el puntero (no importa dónde se toque), tocar y soltar sin moverlo es el
@@ -112,7 +113,8 @@ lugar de estirado.
     app paquete por paquete. También manda sonido (440 Hz a la izquierda y 880 Hz a la derecha, que la app graba
     en un WAV), saluda por `input_channel_v1`, revisa cada estado del control que manda la app, las teclas
     (`Ab@1` y Enter, con Shift) y el ratón (movimientos partidos en pasos de 4096 o menos, en orden con los
-    clics), y le manda órdenes de vibración.
+    clics), y le manda órdenes de vibración, solo si la app le dijo que el control vibra (como el servidor de
+    verdad).
 - `udp_log.py`: muestra el registro que manda la consola.
 - `arte/hacer_arte.py`: dibuja el ícono y las pantallas de arranque.
 
@@ -122,4 +124,5 @@ El código es propio; el protocolo se estudió en:
 
 - [Kasumi](https://github.com/p0mpurin/Kasumi) (GPL-3.0), cliente de GeForce NOW para la New 3DS.
 - [OpenNOW-Vita](https://github.com/OpenCloudGaming/OpenNOW-vita) (MPL-2.0), cliente para la PS Vita.
-- [CloudNow](https://github.com/owenselles/CloudNow) (MIT), cliente para Apple TV: el formato de la vibración.
+- [CloudNow](https://github.com/owenselles/CloudNow) (MIT), cliente para Apple TV: el formato de la vibración y el
+  aviso que la enciende.

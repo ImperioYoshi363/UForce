@@ -4,6 +4,7 @@
 
 #define TIPO_LATIDO 2
 #define TIPO_MANDO 12
+#define TIPO_HAPTICA 13 // INPUT_HAPTICS_ENABLED en CloudNow
 #define SALUDO 526      // 0e 02
 #define VIBRACION 267   // 0b 01
 #define VIBRACION_OC 17 // la otra forma de la vibracion (la de "oc" en CloudNow)
@@ -109,6 +110,15 @@ static int envolver(uint8_t *out, int n, uint64_t us, int version, int suelto)
       pon_be16(out + 10, (uint16_t)n);
    }
    return o + n;
+}
+
+int en_haptica(int activa, uint64_t us, int version, uint8_t out[EN_MAX])
+{
+   uint8_t *p = out + 10;
+   memset(p, 0, 6);
+   pon_le16(p, TIPO_HAPTICA);    // tipo en little endian
+   pon_be16(p + 4, activa ? 1 : 0); // y el valor en big endian, como las teclas
+   return envolver(out, 6, us, version, 1);
 }
 
 int en_raton_mover(int dx, int dy, uint64_t us, int version, uint8_t out[EN_MAX])

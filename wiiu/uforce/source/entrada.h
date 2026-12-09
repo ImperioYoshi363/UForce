@@ -9,6 +9,8 @@
 //   cliente  -> raton: mover (relativo: no hay posicion absoluta) y botones; teclas (codigo virtual de Windows y
 //               scancode). En la version 3 los botones y las teclas van con otra envoltura (0x23, la hora, 0x22,
 //               sin largo)
+//   cliente  -> "el control vibra": tipo 13 y un 1 (0d 00 00 00 00 01; en la version 3 con la envoltura 0x22).
+//               Segun CloudNow, sin eso el servidor no manda ninguna vibracion
 //   servidor -> vibracion: los dos motores del mando de Xbox, de 0 a 65535, sin duracion (dura hasta la siguiente)
 #pragma once
 #include <stdint.h>
@@ -51,6 +53,8 @@ typedef struct
 int en_saludo(const uint8_t *d, int n);
 // El latido (4 bytes).
 int en_latido(uint8_t out[4]);
+// El aviso de que el control vibra (1) o ya no (0): 6 bytes, o 16 en la version 3.
+int en_haptica(int activa, uint64_t us, int version, uint8_t out[EN_MAX]);
 // La hora es en microsegundos desde que empezo la conexion. Todas devuelven los bytes armados.
 int en_mando(const EnMando *m, uint64_t us, int version, uint8_t out[EN_MAX]);                   // 38 o 50
 int en_raton_mover(int dx, int dy, uint64_t us, int version, uint8_t out[EN_MAX]);              // 22 o 34

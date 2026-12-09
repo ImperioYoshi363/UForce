@@ -57,6 +57,7 @@ static uint32_t sAlEncolar[4]; // recibidos, tirados por la cola, tirados y resi
 // controles: desde cuando estan abiertos los canales, y lo ultimo mandado
 static uint64_t sCanalesMs, sCanalesUs, sUltimoLatido, sUltimoMando, sUltimoAudio;
 static uint32_t sMandoEnviado, sCambiosAnotados, sDesconocidos;
+static int sHapticaAvisada; // ya se le dijo al servidor que el control vibra
 static uint32_t sControlAntes; // botones y gatillos (bits 16 y 17) del ultimo estado mandado
 static uint32_t sMsgControl, sMsgOtros; // mensajes de control_channel y de los demas canales (para el registro)
 
@@ -326,6 +327,15 @@ static void mandar_entrada(uint64_t ahora)
       plat_log("stream: el servidor no saludo por %s en %d ms: los controles van con la version 2", CANAL_ENTRADA,
                SIN_SALUDO_MS);
    }
+   if (!sHapticaAvisada) {
+      // el servidor no manda vibracion hasta que se le dice que el control vibra (CloudNow); una vez basta
+      uint8_t h[EN_MAX];
+      int n = en_haptica(1, plat_us() - sCanalesUs, sExtra.version, h);
+      if (pc_enviar(sPc, CANAL_ENTRADA, 0, h, n) >= 0) {
+         sHapticaAvisada = 1;
+         plat_log("stream: se le dice al servidor que el control vibra (%d bytes por %s)", n, CANAL_ENTRADA);
+      }
+   }
    if (ahora - sUltimoLatido >= LATIDO_MS) {
       uint8_t l[4];
       pc_enviar(sPc, CANAL_ENTRADA, 0, l, en_latido(l));
@@ -579,6 +589,7 @@ int stream_crear(const char *oferta, const PcOpciones *op, char *respuesta, int 
    sMotivo[0] = 0;
    sCanalesMs = sCanalesUs = sUltimoLatido = sUltimoMando = sUltimoAudio = 0;
    sMandoEnviado = sCambiosAnotados = sDesconocidos = sControlAntes = 0;
+   sHapticaAvisada = 0;
    sMsgControl = sMsgOtros = 0;
    OSLockMutex(&sCola);
    sIni = sCuantos = sTomada = 0;

@@ -12,7 +12,8 @@ conecta a nada fuera de esta PC.
   revisar la retroalimentacion que manda la app (el formato, que lo que dice que llego si se mando y las horas)
 - fase 3: el sonido (Opus estereo: 440 Hz a la izquierda y 880 Hz a la derecha, que la app graba en un WAV), el
   saludo por input_channel_v1 (0e 02 03 00) y lo que la app manda por ahi (latidos y el estado del control, version 3,
-  con la secuencia de prueba de prueba_partida.c) y ordenes de vibracion en las formas que se conocen
+  con la secuencia de prueba de prueba_partida.c) y ordenes de vibracion en las formas que se conocen, que (como
+  el servidor de verdad, segun CloudNow) solo salen si la app dijo que el control vibra (tipo 13 = 1)
 
   python -I tools/pc/probar_fase2.py [VIDEO.h264]        (antes: bash tools/pc/build.sh)
 """
@@ -424,12 +425,22 @@ class PistaAudio(MediaStreamTrack):
         return f
 
 
+def es_haptica(m):
+    """El aviso "el control vibra" de la version 3: 23, la hora, 22, el tipo 13 y un 1 (big endian)."""
+    return isinstance(m, bytes) and len(m) == 16 and m[0] == 0x23 and m[9] == 0x22 \
+        and m[10:16] == bytes.fromhex("0d0000000001")
+
+
 async def entrada_falsa(ch):
-    """input_channel_v1 del lado del servidor: el saludo y, a los 3 s, las ordenes de vibracion."""
+    """input_channel_v1 del lado del servidor: el saludo y, a los 3 s, las ordenes de vibracion, solo si la app
+    dijo que el control vibra (como el servidor de verdad)."""
     await asyncio.sleep(SALUDO_TRAS)
     VIO["t_saludo"] = time.monotonic()
     ch.send(SALUDO)
     await asyncio.sleep(3.0)
+    if not any(es_haptica(m) for _, m in VIO["entrada"]):
+        print("[falso] la app no dijo que el control vibra: no se manda vibracion", flush=True)
+        return
     for m, _ in VIBRACIONES:
         if ch.readyState != "open":
             return
@@ -802,6 +813,10 @@ def leer_evento(m):
         if hora2 != hora:
             return f"tecla: horas {hora} {hora2}"
         return ("tecla", int(tipo == 3), vk, mods, scan, hora)
+    if m[9] == 0x22 and tipo == 13:
+        if len(m) != 16 or m[14:16] not in (b"\x00\x00", b"\x00\x01"):
+            return f"haptica: {m.hex()}"
+        return ("haptica", m[15], hora)
     if m[9] == 0x22 and tipo in (8, 9):
         if len(m) != 28:
             return f"boton: largo {len(m)}"
@@ -898,6 +913,14 @@ def revisar_entrada(out, err):
     revisar("controles: nada por el canal parcialmente confiable",
             not [1 for e, _ in VIO["entrada_otros"] if e == "input_channel_partially_reliable"],
             str(VIO["entrada_otros"][:3]))
+    hapticas = [(i, e[1]) for i, (_, e) in enumerate(eventos) if e[0] == "haptica"]
+    primer_mando = mandos[0][0] if mandos else None
+    t_haptica = [t for t, e in eventos if e[0] == "haptica"]
+    revisar("vibracion: la app dice una vez, antes del primer estado del control, que el control vibra "
+            "(23, hora, 22, 0d 00 00 00 00 01)",
+            [v for _, v in hapticas] == [1] and primer_mando is not None and t_haptica[0] <= primer_mando
+            and "se le dice al servidor que el control vibra (16 bytes por input_channel_v1)" in err,
+            f"{hapticas}, primero {t_haptica[:1]}, primer estado {primer_mando}")
     esperadas = [f"VIBRACION fuerte {v[0]} | debil {v[1]}" for _, v in VIBRACIONES if v]
     revisar("vibracion: las cuatro ordenes (tres formas y la de parar) llegan con sus motores",
             lineas(out, "VIBRACION") == esperadas, f"{lineas(out, 'VIBRACION')} en vez de {esperadas}")
