@@ -27,7 +27,7 @@
 #define LATIDO_MS 5000
 
 // Cuando deja de llegar el video. No se reconecta: al volver a firmar, NVIDIA quita al jugador de antes y
-// cierra la sesion 180 s despues, con el mismo nombre o con otro (consola, 10 dic 2026, 5 de 5; ver LEEME). Si el
+// cierra la sesion 180 s despues, con el mismo nombre o con otro (consola, 10 dic 2026, 5 de 5; ver NOTAS.md). Si el
 // corte es corto, el video vuelve solo por la misma conexion; si no, la partida se termina.
 #define SIN_VIDEO_MS 12000           // jugando sin cuadros y sin senalizacion: se perdio la conexion
 #define ESPERA_VUELTA_MS 20000       // con la senalizacion abierta, lo que se espera a que el video vuelva solo

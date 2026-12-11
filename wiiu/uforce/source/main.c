@@ -40,7 +40,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#define VERSION "0.4"
+#define VERSION "1.0"
 #define CARPETA_APP "fs:/vol/external01/wiiu/uforce"
 #define ARCHIVO_SALIDA CARPETA_APP "/salida.txt"
 
