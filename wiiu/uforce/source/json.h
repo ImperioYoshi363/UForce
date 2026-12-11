@@ -42,3 +42,10 @@ Json *json_elemento(const Json *lista, int i);
 // Escribe s como cadena JSON (con comillas) en dst, hasta n bytes y siempre terminada en 0.
 // Devuelve el largo completo que necesita (sin el 0), como snprintf.
 size_t json_escapar(char *dst, size_t n, const char *s);
+
+// Una linea para el registro con lo sencillo de o: "ruta=valor" de cada numero, si/no, null y texto corto (hasta
+// 24 letras), entrando en los objetos, en el primer elemento de las listas de objetos y en los textos que son JSON,
+// hasta 4 niveles ("timerData.remainingSec=300"). De los textos largos solo el largo y de las listas cuantos
+// tienen. Las claves de 'saltar' (separadas por comas; NULL = ninguna) no se miran. Siempre termina en 0; devuelve
+// el largo que hubiera necesitado, como snprintf.
+size_t json_resumen(const Json *o, const char *saltar, char *d, size_t n);

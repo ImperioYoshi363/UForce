@@ -6,9 +6,9 @@
 //
 // Quien la usa:
 //   hilo de red (partida.c): stream_crear (oferta -> respuesta) -> stream_arrancar -> stream_candidato... ->
-//                            stream_estado ... -> stream_terminar
+//                            stream_estado / stream_salud ... -> stream_terminar
 //   hilo principal (main.c): stream_tomar_cuadro / stream_soltar_cuadro, stream_pedir_clave, stream_mando,
-//                            stream_tecla, stream_raton_..., stream_tomar_vibracion
+//                            stream_tecla, stream_raton_..., stream_tomar_vibracion, stream_tomar_aviso_tiempo
 // El audio lo toca el mismo hilo de la conexion.
 #pragma once
 #include "audio.h"
@@ -56,6 +56,15 @@ typedef struct
 } StEstadExtra;
 void stream_estad_extra(StEstadExtra *e);
 
+// Para decidir si la conexion se perdio (partida.c espera a que vuelva) o si el servidor termino la partida a
+// proposito.
+typedef struct
+{
+   uint32_t sinVideoMs; // desde el ultimo cuadro que llego (o desde stream_crear, si todavia ninguno)
+   int finServidor;     // llego exitMessage por control_channel: se cerro el juego, se acabo el tiempo...
+} StSalud;
+void stream_salud(StSalud *s);
+
 // ---- hilo principal
 typedef struct
 {
@@ -84,3 +93,11 @@ typedef struct
 } StVibracion;
 // La ultima orden de vibracion del juego; 1 si llego una nueva desde la vez anterior.
 int stream_tomar_vibracion(StVibracion *v);
+
+// Un aviso del tiempo de GeForce NOW (timerNotification por control_channel): 1 si llego uno desde la vez
+// anterior, con su codigo (1 o 2: se acerca el limite de la sesion; 4: sin actividad; 6: el limite maximo) y los
+// segundos que quedan (-1 si no vinieron).
+int stream_tomar_aviso_tiempo(int *codigo, int *segundos);
+// Lo que le falta a la sesion segun GeForce NOW (beforeEventMS de SESSION_LENGTH_TIMER, al llegar): 1 si llego uno
+// desde la vez anterior.
+int stream_tomar_falta(uint32_t *ms);

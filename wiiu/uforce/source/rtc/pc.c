@@ -25,6 +25,10 @@
 #define TWCC_VENTANA 4096 // numeros de transport-cc que se recuerdan (a 8 Mbps llegan ~900 paquetes por segundo)
 #define TWCC_MAX 400      // paquetes por retroalimentacion
 #define TWCC_CADA_MS 50   // como el navegador con mucho video (cada 50 a 250 ms)
+// Entre pedidos de cuadro clave (PLI) mientras no llega. Antes 1000: tras un corte del Wi-Fi la imagen seguia
+// detenida casi un segundo con los cuadros ya llegando (consola, 10 dic 2026: se tiraron 46 a 67 cuadros por corte
+// esperando el IDR). El navegador pide cada 200 ms; 300 deja que un IDR grande llegue antes de pedir otro.
+#define PLI_CADA_MS 300
 
 int pc_prueba_perdida;
 
@@ -98,6 +102,7 @@ struct Pc
    uint32_t lsr;
    uint64_t tLsr, tRr, tConsent, tUltimoConsent, tPli;
    int pedirClave, avisoConsent;
+   uint64_t cortadoHasta; // prueba: hasta cuando no se manda ni se recibe nada (pc_simular_corte); 0 = no
    char motivo[128]; // por que fallo o se cerro
    uint32_t tasaBps, azar;
    PcEstad estad;
@@ -251,13 +256,32 @@ static void en_cuadro(void *ud, const uint8_t *au, int n, int clave, uint32_t ts
    }
 }
 
+// Durante el corte de prueba (pc_simular_corte) no se manda ni se recibe nada, como sin Wi-Fi.
+static int cortado(Pc *pc)
+{
+   if (!pc->cortadoHasta) {
+      return 0;
+   }
+   if (plat_ms() < pc->cortadoHasta) {
+      return 1;
+   }
+   pc->cortadoHasta = 0;
+   plat_log("rtc: PRUEBA: termino el corte simulado");
+   return 0;
+}
+
+static int udp_enviar(Pc *pc, const PlatDir *a, const void *d, int n)
+{
+   return cortado(pc) ? n : plat_udp_enviar(pc->sock, a, d, n);
+}
+
 static void rtcp_mandar(Pc *pc, uint8_t *b, int n)
 {
    if (!pc->srtpListo || pc->elegido < 0) {
       return;
    }
    int m = srtp_cerrar_rtcp(&pc->salida, b, n);
-   plat_udp_enviar(pc->sock, &pc->rem[pc->elegido].dir, b, m);
+   udp_enviar(pc, &pc->rem[pc->elegido].dir, b, m);
 }
 
 static void en_nack(void *ud, uint16_t pid, uint16_t blp)
@@ -333,7 +357,7 @@ static void buscar_srflx(Pc *pc)
       stun_terminar(&s, NULL, 1);
       uint32_t otros = 0;
       for (int intento = 0; intento < 3 && !pc->tieneSrflx; intento++) {
-         plat_udp_enviar(pc->sock, &d, s.b, s.n);
+         udp_enviar(pc, &d, s.b, s.n);
          uint64_t fin = plat_ms() + 400;
          while (plat_ms() < fin && !pc->tieneSrflx) {
             PlatDir de;
@@ -937,7 +961,7 @@ static void mandar_comprobacion(Pc *pc, int i, int tipo)
       stun_attr(&s, STUN_A_USE_CANDIDATE, NULL, 0);
    }
    stun_terminar(&s, pc->pwdRemoto, 1);
-   plat_udp_enviar(pc->sock, &pc->rem[i].dir, s.b, s.n);
+   udp_enviar(pc, &pc->rem[i].dir, s.b, s.n);
    pc->rem[i].ultimo = t->cuando;
    pc->rem[i].intentos++;
 }
@@ -945,7 +969,7 @@ static void mandar_comprobacion(Pc *pc, int i, int tipo)
 static int dtls_enviar(void *ud, const uint8_t *d, int n)
 {
    Pc *pc = ud;
-   return plat_udp_enviar(pc->sock, &pc->rem[pc->elegido].dir, d, n);
+   return udp_enviar(pc, &pc->rem[pc->elegido].dir, d, n);
 }
 
 static void sctp_salida(void *ud, const uint8_t *d, int n)
@@ -1101,7 +1125,7 @@ static void stun_entrante(Pc *pc, const PlatDir *de, const uint8_t *d, int n)
       stun_empezar(&r, STUN_EXITO, m.tid);
       stun_attr_xor_dir(&r, de->ip, de->puerto);
       stun_terminar(&r, pc->pwd, 1);
-      plat_udp_enviar(pc->sock, de, r.b, r.n);
+      udp_enviar(pc, de, r.b, r.n);
       if (pc->estad.stunPeticiones++ == 0) {
          char t[16];
          ip_texto(de->ip, t);
@@ -1153,6 +1177,10 @@ static void stun_entrante(Pc *pc, const PlatDir *de, const uint8_t *d, int n)
          empezar_dtls(pc);
       }
    } else {
+      if (ahora - pc->tUltimoConsent > 5000) {
+         plat_log("rtc: el servidor volvio a contestar el consentimiento (tras %u s)",
+                  (unsigned)((ahora - pc->tUltimoConsent) / 1000));
+      }
       pc->tUltimoConsent = ahora;
       pc->avisoConsent = 0;
    }
@@ -1604,6 +1632,9 @@ int pc_paso(Pc *pc, int esperaMs)
       if (n <= 0) {
          break;
       }
+      if (cortado(pc)) {
+         continue;
+      }
       procesar(pc, &de, pc->buf, n, plat_ms());
    }
    uint64_t ahora = plat_ms();
@@ -1642,7 +1673,7 @@ int pc_paso(Pc *pc, int esperaMs)
          for (int i = 0; i < 4 && twcc_mandar(pc); i++) {
          }
       }
-      if (pc->pedirClave && pc->ssrcVideo && ahora - pc->tPli >= 1000) {
+      if (pc->pedirClave && pc->ssrcVideo && ahora - pc->tPli >= PLI_CADA_MS) {
          int porPerdida = pc->pedirClave == 2;
          pc->pedirClave = 0;
          pc->tPli = ahora;
@@ -1686,6 +1717,11 @@ int pc_enviar(Pc *pc, const char *canal, int texto, const void *d, int n)
       }
    }
    return -1;
+}
+
+void pc_simular_corte(Pc *pc, uint32_t ms)
+{
+   pc->cortadoHasta = plat_ms() + ms;
 }
 
 void pc_pedir_clave(Pc *pc)

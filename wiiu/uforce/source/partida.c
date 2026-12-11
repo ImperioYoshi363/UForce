@@ -26,6 +26,17 @@
 #define PEER_INFO_MS 10000 // sin oferta en este tiempo se manda peer_info v2 (como OpenNOW-Vita)
 #define LATIDO_MS 5000
 
+// Cuando deja de llegar el video. No se reconecta: al volver a firmar, NVIDIA quita al jugador de antes y
+// cierra la sesion 180 s despues, con el mismo nombre o con otro (consola, 10 dic 2026, 5 de 5; ver LEEME). Si el
+// corte es corto, el video vuelve solo por la misma conexion; si no, la partida se termina.
+#define SIN_VIDEO_MS 12000           // jugando sin cuadros y sin senalizacion: se perdio la conexion
+#define ESPERA_VUELTA_MS 20000       // con la senalizacion abierta, lo que se espera a que el video vuelva solo
+                                     // (NVIDIA la cierra unos 16 s despues de dejar de oir a la consola)
+#define AVISO_ESPERA_MS 3000         // desde aqui sin video se anota que se espera (la pantalla lo dice a los 3 s)
+#define GRACIA_FIN_MS 1500           // la conexion se perdio: se espera un BYE o exitMessage antes de terminar
+#define LIMITE_GRATIS_S 3600         // la sesion de la cuenta gratis
+#define MARGEN_LIMITE_S 120          // si GeForce NOW cierra desde 2 min antes del limite, fue por el tiempo
+
 // ---------------------------------------------------------------- utilidades
 
 static char *armar(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -94,7 +105,8 @@ static void flex(const Json *v, char *d, size_t n)
 }
 
 // El estado de la sesion: numero o nombre (OpenNOW-Vita, FlexibleStatus). 0 fila, 1 preparando, 2 lista,
-// 3 transmitiendo, 4 fallo o cerrada, -1 no se sabe.
+// 3 transmitiendo, 4 y 5 en pausa (se corto la conexion; segun Kasumi), 6 reanudandose, 7 o mas terminada, -1 no se
+// sabe. (OpenNOW-Vita toma el 4 por cerrada: antes de jugar se trata asi.)
 static int estado_sesion(const Json *v)
 {
    if (!v) {
@@ -124,15 +136,21 @@ static int estado_sesion(const Json *v)
          return 1;
       }
    }
-   if (!strcmp(s, "active") || !strcmp(s, "ready") || !strcmp(s, "paused")) {
+   if (!strcmp(s, "active") || !strcmp(s, "ready")) {
       return 2;
+   }
+   if (!strcmp(s, "paused")) {
+      return 5;
+   }
+   if (!strcmp(s, "resuming")) {
+      return 6;
    }
    if (!strcmp(s, "streaming") || !strcmp(s, "playing") || !strcmp(s, "connected")) {
       return 3;
    }
    if (strstr(s, "fail") || strstr(s, "error") || strstr(s, "closed") || strstr(s, "terminated") ||
        strstr(s, "cancel")) {
-      return 4;
+      return 7;
    }
    return -1;
 }
@@ -221,7 +239,7 @@ static void cerrar_viejas(const char *cm)
          char sid[80];
          flex(json_campo(s, "sessionId"), sid, sizeof(sid));
          int st = estado_sesion(json_campo(s, "status"));
-         if (sid[0] && st != 4) {
+         if (sid[0] && st != 4 && st < 7) {
             char *u = armar("%s/v2/session/%s", cm, sid);
             RedRespuesta d;
             cm_pedir("DELETE", u, NULL, &d);
@@ -645,7 +663,8 @@ static void senal_mensaje(Senal *s, const char *texto)
    }
    const char *error = json_texto(m, "error");
    if (error) {
-      WHBLogPrintf("partida: error de la senalizacion: %s", error);
+      // el mensaje entero (no trae secretos), para saber de que conexion habla
+      WHBLogPrintf("partida: error de la senalizacion: %.200s", texto);
       if (strcmp(error, "peerRemoved") == 0) {
          snprintf(s->fin, sizeof(s->fin), "peerRemoved");
       }
@@ -715,13 +734,16 @@ static int senal_atender(Senal *s, int esperaMs)
 // ---------------------------------------------------------------- la partida
 
 static Senal sSenal;
+
 static char sRespuesta[16384];
 
 // Espera a que CloudMatch tenga servidor (fila, anuncios, actualizaciones del juego). 0 = listo (en *sesion el JSON
-// completo, que hay que liberar), 1 = fin ya puesto, -1 = el usuario la dejo.
-static int esperar_servidor(const char *sid, const char *base, Json **sesion)
+// completo, que hay que liberar), 1 = fin ya puesto, -1 = el usuario la dejo. *anuncios = 1 si hubo anuncios (la
+// cuenta gratis).
+static int esperar_servidor(const char *sid, const char *base, Json **sesion, int *anuncios)
 {
    uint64_t t0 = gfn_ahora_ms();
+   *anuncios = 0;
    int errores = 0, ultimaFila = -1, ultimoPaso = -1;
    char contestados[MAX_ANUNCIOS][64];
    int nContestados = 0;
@@ -773,6 +795,9 @@ static int esperar_servidor(const char *sid, const char *base, Json **sesion)
       if (!ads) {
          ads = json_campo(s, "ads");
       }
+      if (json_verdad(s, "sessionAdsRequired") || json_cuantos(ads) > 0) {
+         *anuncios = 1;
+      }
       for (int i = 0; i < json_cuantos(ads); i++) {
          char id[64];
          flex(json_campo(json_elemento(ads, i), "adId"), id, sizeof(id));
@@ -815,7 +840,7 @@ static int esperar_servidor(const char *sid, const char *base, Json **sesion)
          *sesion = j;
          return 0;
       }
-      if (st == 4) {
+      if (st >= 7 || st == 4) {
          char d[320];
          Json *rs = json_campo(j, "requestStatus");
          snprintf(d, sizeof(d), "statusCode %.0f %s", json_numero(rs, "statusCode", 0.0),
@@ -839,36 +864,327 @@ static int esperar_servidor(const char *sid, const char *base, Json **sesion)
    }
 }
 
+// ---------------------------------------------------------------- conectar y jugar
+
+enum
+{
+   P_DEJADA,    // el usuario la dejo (o se sale de la app)
+   P_FIN,       // termino: gfn_i_fin ya se llamo
+   P_CONECTADA, // conectar: la conexion arranco
+};
+
+// Lo que hace falta para conectarse a la sesion
+typedef struct
+{
+   char idioma[16];  // es_MX
+   char sid[80];
+   char base[200];   // quien contesta por la sesion (el servidor asignado, o CloudMatch)
+   char real[128];   // el servidor del juego
+   char senal[300];  // la URL de la senalizacion
+   char mip[16];     // la direccion de medios que da CloudMatch (si la da)
+   int mpuerto, hayMedios;
+   int ancho, alto, fps, kbps, twcc;
+   int jugando;      // ya hubo video en esta partida
+   uint64_t desdeMs; // cuando se dio el servidor (gfn_ahora_ms)
+   int limiteS;      // lo que dura la sesion (cuenta gratis: LIMITE_GRATIS_S); 0 = no se sabe
+} Partida;
+
+static Partida sP;
+
+#ifdef GFN_PRUEBA_PC
+// en la PC la prueba puede acortar la hora de la cuenta gratis
+static int limite_gratis(void)
+{
+   const char *e = getenv("UFORCE_LIMITE_S");
+   return e && atoi(e) > 0 ? atoi(e) : LIMITE_GRATIS_S;
+}
+// y lo que se espera a que el video vuelva solo
+static uint32_t espera_vuelta(void)
+{
+   const char *e = getenv("UFORCE_ESPERA_VUELTA_MS");
+   return e && atoi(e) > 0 ? (uint32_t)atoi(e) : ESPERA_VUELTA_MS;
+}
+#else
+#define limite_gratis() LIMITE_GRATIS_S
+#define espera_vuelta() ESPERA_VUELTA_MS
+#endif
+
+// La senalizacion, la IP publica y la direccion de medios del servidor, de la sesion de CloudMatch.
+static void leer_servidor(Partida *p, const Json *s)
+{
+   char real[128];
+   servidor(s, real, sizeof(real));
+   if (real[0]) {
+      snprintf(p->real, sizeof(p->real), "%s", real);
+   }
+   url_senal(s, p->real, p->senal, sizeof(p->senal));
+   ip_publica(p->real, sSenal.ip, sizeof(sSenal.ip));
+   p->mip[0] = 0;
+   p->mpuerto = 0;
+   p->hayMedios = medios(s, p->real, p->mip, sizeof(p->mip), &p->mpuerto);
+}
+
+// Los nombres de los campos de la sesion (sin sus valores), una vez: para ir conociendo lo que manda CloudMatch.
+static void anotar_campos(const Json *s)
+{
+   char l[700];
+   int k = 0;
+   for (const Json *c = s && s->tipo == JSON_OBJETO ? s->hijo : NULL; c && k < (int)sizeof(l) - 48; c = c->sig) {
+      k += snprintf(l + k, sizeof(l) - (size_t)k, "%s%.40s", k ? " " : "", c->clave ? c->clave : "?");
+   }
+   WHBLogPrintf("partida: campos de la sesion: %s", k ? l : "(ninguno)");
+   // los que pueden decir cuanto dura la sesion y cuando avisa que no hay actividad (consola, 10 dic 2026)
+   char r[440];
+   json_resumen(json_campo(s, "sessionControlInfo"), NULL, r, sizeof(r));
+   WHBLogPrintf("partida: sessionControlInfo: %s", r[0] ? r : "(vacio)");
+   WHBLogPrintf("partida: userIdleWarningTimeoutInMs %.0f", json_numero(s, "userIdleWarningTimeoutInMs", -1.0));
+}
+
+// Firma en la senalizacion, espera la oferta, contesta y arranca la conexion. P_CONECTADA, P_DEJADA o P_FIN (ya
+// puesto).
+static int conectar(Partida *p)
+{
+   free(sSenal.oferta);
+   sSenal.oferta = NULL;
+   sSenal.fin[0] = 0;
+   sSenal.idLocal = 0;
+   sSenal.idRemoto = 1;
+   sSenal.conStream = 0;
+   sSenal.nPend = sSenal.remotos = 0;
+   uint32_t az;
+   rtc_azar(&az, sizeof(az));
+   snprintf(sSenal.nombre, sizeof(sSenal.nombre), "peer-%u", (unsigned)az);
+   char signIn[512];
+   url_sign_in(p->senal, p->sid, sSenal.nombre, signIn, sizeof(signIn));
+   gfn_i_paso("Conectando con el servidor del juego...");
+   char *proto = armar("Sec-WebSocket-Protocol: x-nv-sessionid.%s", p->sid);
+   const char *cab[] = {proto, "Origin: " GFN_PLAY, "User-Agent: " RED_AGENTE, NULL};
+   char err[160];
+   sSenal.ws = ws_abrir(signIn, cab, err, sizeof(err));
+   free(proto);
+   if (!sSenal.ws) {
+      if (gfn_i_dejar()) {
+         return P_DEJADA;
+      }
+      gfn_i_fin("No se pudo conectar con el servidor del juego", err);
+      return P_FIN;
+   }
+   sSenal.tLatido = gfn_ahora_ms();
+   WHBLogPrintf("partida: senalizacion abierta (IP del servidor %s)", sSenal.ip[0] ? sSenal.ip : "?");
+
+   // ---- la oferta
+   gfn_i_paso("Esperando la oferta de video...");
+   uint64_t desde = gfn_ahora_ms();
+   int pedida = 0;
+   while (!sSenal.oferta && !sSenal.fin[0] && !gfn_i_dejar()) {
+      uint64_t t = gfn_ahora_ms() - desde;
+      if (t > ESPERA_OFERTA_MS) {
+         break;
+      }
+      if (t > PEER_INFO_MS && !pedida) {
+         pedida = 1;
+         WHBLogPrint("partida: 10 s sin oferta: mando peer_info v2");
+         senal_peer_info_v2(&sSenal);
+      }
+      if (senal_atender(&sSenal, 50) < 0) {
+         break;
+      }
+   }
+   if (gfn_i_dejar()) {
+      return P_DEJADA;
+   }
+   if (!sSenal.oferta) {
+      gfn_i_fin("El servidor no mandó la oferta de video", sSenal.fin[0] ? sSenal.fin : T("No llegó en 30 s."));
+      return P_FIN;
+   }
+
+   // ---- la respuesta
+   gfn_i_paso("Conectando el video...");
+   char *oferta = arreglar_ip(sSenal.oferta, sSenal.ip);
+   PcOpciones op = {p->kbps, p->twcc};
+   int ok = oferta && stream_crear(oferta, &op, sRespuesta, sizeof(sRespuesta)) == 0;
+   char mid0[32];
+   primer_atributo(oferta ? oferta : "", "mid", mid0, sizeof(mid0));
+   free(oferta);
+   if (!ok) {
+      gfn_i_fin("No se pudo preparar la conexión de video",
+                "No se pudo abrir el puerto UDP de la consola o la oferta no trae video H.264 (ver el registro).");
+      return P_FIN;
+   }
+   if (!mid0[0]) {
+      snprintf(mid0, sizeof(mid0), "0");
+   }
+   char *nvst = nvst_sdp(p->ancho, p->alto, p->fps, p->kbps);
+   char *qs = comillas(sRespuesta);
+   char *qn = comillas(nvst ? nvst : "");
+   char *resp = armar("{\"type\":\"answer\",\"sdp\":%s,\"nvstSdp\":%s}", qs ? qs : "\"\"", qn ? qn : "\"\"");
+   int env = resp ? senal_peer(&sSenal, resp) : -1;
+   free(nvst);
+   free(qs);
+   free(qn);
+   free(resp);
+   if (env != 0) {
+      gfn_i_fin("No se pudo conectar con el servidor del juego", T("No se pudo mandar la respuesta SDP."));
+      return P_FIN;
+   }
+   char lineas[4][160];
+   int nc = stream_candidatos(lineas, 4);
+   for (int i = 0; i < nc; i++) {
+      char *qc = comillas(lineas[i]);
+      char *c = armar("{\"candidate\":%s,\"sdpMid\":\"%s\",\"sdpMLineIndex\":0,\"usernameFragment\":\"%s\"}",
+                      qc ? qc : "\"\"", mid0, stream_ufrag());
+      if (c) {
+         senal_peer(&sSenal, c);
+      }
+      WHBLogPrintf("partida: candidato propio %s", lineas[i]);
+      free(c);
+      free(qc);
+   }
+   // los candidatos que ya llegaron, y la direccion de medios de CloudMatch si la dio
+   for (int i = 0; i < sSenal.nPend; i++) {
+      stream_candidato(sSenal.pend[i]);
+   }
+   sSenal.nPend = 0;
+   if (p->hayMedios) {
+      char c[160];
+      snprintf(c, sizeof(c), "candidate:1 1 UDP 2122260223 %s %d typ host", p->mip, p->mpuerto);
+      WHBLogPrintf("partida: candidato de CloudMatch (medios) %s:%d", p->mip, p->mpuerto);
+      stream_candidato(c);
+   }
+   if (stream_arrancar() != 0) {
+      gfn_i_fin("No se pudo empezar la transmisión", "No se pudo crear el hilo de la conexión.");
+      return P_FIN;
+   }
+   sSenal.conStream = 1;
+   return P_CONECTADA;
+}
+
+// Juega hasta que el usuario deja (P_DEJADA) o la partida termina (P_FIN, ya avisado): la termino el servidor (BYE,
+// peerRemoved o exitMessage) o se perdio la conexion (se corto, o el video no volvio).
+static int jugar(Partida *p)
+{
+   int avisoSinCandidato = 0, avisoEspera = 0;
+   uint32_t hueco = 0; // el rato mas largo sin video desde la ultima vez que llego
+   uint64_t inicio = gfn_ahora_ms(), videoDesde = 0, perdidaDesde = 0;
+   char motivo[200] = "";
+   for (;;) {
+      if (gfn_i_dejar()) {
+         return P_DEJADA;
+      }
+      senal_atender(&sSenal, 50);
+      uint64_t ahora = gfn_ahora_ms();
+      char m[160];
+      StEstado st = stream_estado(m, sizeof(m));
+      StSalud sa;
+      stream_salud(&sa);
+      if (st == ST_JUGANDO && !videoDesde) {
+         videoDesde = ahora;
+         p->jugando = 1;
+         gfn_i_jugando();
+         WHBLogPrintf("partida: llego el video (%.1f s despues de la respuesta)", (double)(ahora - inicio) / 1000.0);
+      }
+      if (sSenal.fin[0] && (strcmp(sSenal.fin, "peerRemoved") == 0 || strstr(sSenal.fin, "BYE"))) {
+         gfn_i_fin(p->jugando ? "Terminó la partida" : "No se pudo conectar el video", sSenal.fin);
+         return P_FIN;
+      }
+      // Sin video: un corte corto del Wi-Fi no tumba la senalizacion y la conexion puede volver sola (la app sigue
+      // mandando el consentimiento de ICE cada 2 s y PLI cada 300 ms); mientras, la pantalla dice que se espera.
+      // NVIDIA cierra la senalizacion unos 16 s despues de dejar de oir a la consola (10 dic 2026, 16:54): entonces
+      // ya no vuelve.
+      uint32_t limite = sSenal.ws ? espera_vuelta() : SIN_VIDEO_MS;
+      if (videoDesde) {
+         if (sa.sinVideoMs > hueco) {
+            hueco = sa.sinVideoMs;
+         }
+         if (sa.sinVideoMs < 1000) {
+            if (hueco >= AVISO_ESPERA_MS) {
+               WHBLogPrintf("partida: el video volvio solo tras %u s sin video", (unsigned)(hueco / 1000));
+            }
+            hueco = 0;
+            avisoEspera = 0;
+         } else if (sa.sinVideoMs >= AVISO_ESPERA_MS && !avisoEspera) {
+            avisoEspera = 1;
+            WHBLogPrintf("partida: %u s sin video: se espera hasta %u s a que vuelva por la misma conexion%s",
+                         (unsigned)(AVISO_ESPERA_MS / 1000), (unsigned)(limite / 1000),
+                         sSenal.ws ? "" : " (la senalizacion ya se cerro)");
+         }
+      }
+      int perdida = st == ST_TERMINO || (p->jugando && sa.sinVideoMs > limite);
+      if (!perdida) {
+         perdidaDesde = 0;
+      } else {
+         if (!perdidaDesde) {
+            perdidaDesde = ahora;
+            if (st == ST_TERMINO) {
+               snprintf(motivo, sizeof(motivo), "%s", m);
+            } else {
+               snprintf(motivo, sizeof(motivo), T("Se perdió la conexión: no llegó video en %u s."),
+                        (unsigned)(sa.sinVideoMs / 1000));
+            }
+            WHBLogPrintf("partida: la conexion se perdio (%s); se espera un BYE %d ms", motivo, GRACIA_FIN_MS);
+         }
+         // un momento para que llegue el BYE o el exitMessage, si el que corto fue el servidor
+         if (sa.finServidor) {
+            // la cuenta gratis termina justo a la hora (consola, 10 dic 2026: exitMessage a los 3604 s)
+            uint32_t s = (uint32_t)((gfn_ahora_ms() - p->desdeMs) / 1000);
+            WHBLogPrintf("partida: GeForce NOW cerro la sesion a los %u s de darse el servidor", (unsigned)s);
+            if (p->limiteS > 0 && s + MARGEN_LIMITE_S >= (uint32_t)p->limiteS) {
+               gfn_i_fin("Terminó la partida", "Se acabó la hora de juego de la cuenta gratis.");
+            } else {
+               gfn_i_fin("Terminó la partida", "GeForce NOW terminó la sesión.");
+            }
+            return P_FIN;
+         }
+         if (ahora - perdidaDesde >= GRACIA_FIN_MS) {
+            if (!p->jugando) {
+               gfn_i_fin("No se pudo conectar el video", motivo);
+               return P_FIN;
+            }
+            WHBLogPrint("partida: no se reconecta (NVIDIA cerraria la sesion 180 s despues): se termina la partida");
+            gfn_i_fin("Terminó la partida", motivo);
+            return P_FIN;
+         }
+      }
+      if (!p->jugando && !sSenal.remotos && !p->hayMedios && !avisoSinCandidato && ahora - inicio > 5000) {
+         avisoSinCandidato = 1;
+         WHBLogPrint("partida: 5 s sin candidatos del servidor");
+      }
+   }
+}
+
 int partida_jugar(const char *appId, const char *nombre)
 {
-   int ancho = PARTIDA_ANCHO, alto = PARTIDA_ALTO, fps = PARTIDA_FPS;
-   int kbps = ajustes_kbps(PARTIDA_KBPS), twcc = ajustes_twcc(1);
-   int res = 0, jugando = 0;
-   char sid[80] = "", base[200];
-   Json *sesion = NULL;
+   Partida *p = &sP;
+   memset(p, 0, sizeof(*p));
    memset(&sSenal, 0, sizeof(sSenal));
+   p->ancho = PARTIDA_ANCHO;
+   p->alto = PARTIDA_ALTO;
+   p->fps = PARTIDA_FPS;
+   p->kbps = ajustes_kbps(PARTIDA_KBPS);
+   p->twcc = ajustes_twcc(1);
+   int res = 0;
+   Json *sesion = NULL;
    if (rtc_iniciar() < 0) {
       gfn_i_fin("No se pudo pedir un servidor", "No se pudo preparar el generador aleatorio.");
       return 1;
    }
    uuid(sCliente);
    const char *cm = gfn_i_cloudmatch();
-   snprintf(base, sizeof(base), "%s", cm);
-   WHBLogPrintf("partida: %s (appId %s), %dx%d a %d fps, tope %d kbps, transport-cc %s", nombre, appId, ancho, alto,
-                fps, kbps, twcc ? "si" : "no");
+   snprintf(p->base, sizeof(p->base), "%s", cm);
+   WHBLogPrintf("partida: %s (appId %s), %dx%d a %d fps, tope %d kbps, transport-cc %s", nombre, appId, p->ancho,
+                p->alto, p->fps, p->kbps, p->twcc ? "si" : "no");
 
    // ---- crear la sesion
    gfn_i_paso("Pidiendo un servidor a GeForce NOW...");
    cerrar_viejas(cm);
-   char idioma[16];
-   snprintf(idioma, sizeof(idioma), "%s", idioma_locale());
-   for (char *c = idioma; *c; c++) {
+   snprintf(p->idioma, sizeof(p->idioma), "%s", idioma_locale());
+   for (char *c = p->idioma; *c; c++) {
       if (*c == '-') {
          *c = '_'; // "es-MX" -> "es_MX"
       }
    }
-   char *url = armar("%s/v2/session?keyboardLayout=%s&languageCode=%s", cm, IDIOMA_TECLADO, idioma);
-   char *cuerpo = cuerpo_sesion(appId, ancho, alto, fps);
+   char *url = armar("%s/v2/session?keyboardLayout=%s&languageCode=%s", cm, IDIOMA_TECLADO, p->idioma);
+   char *cuerpo = cuerpo_sesion(appId, p->ancho, p->alto, p->fps);
    RedRespuesta r;
    Json *j = NULL;
    for (int i = 0; i < 6 && !gfn_i_dejar(); i++) {
@@ -891,9 +1207,9 @@ int partida_jugar(const char *appId, const char *nombre)
    }
    j = json_leer(r.cuerpo);
    if (r.estado == 200 && pedido_ok(j)) {
-      flex(json_campo(json_campo(j, "session"), "sessionId"), sid, sizeof(sid));
+      flex(json_campo(json_campo(j, "session"), "sessionId"), p->sid, sizeof(p->sid));
    }
-   if (!sid[0]) {
+   if (!p->sid[0]) {
       char d[320];
       detalle(&r, d, sizeof(d));
       red_liberar(&r);
@@ -903,21 +1219,30 @@ int partida_jugar(const char *appId, const char *nombre)
    }
    red_liberar(&r);
    json_liberar(j);
-   WHBLogPrintf("partida: sesion creada (%.8s...)", sid);
+   WHBLogPrintf("partida: sesion creada (%.8s...)", p->sid);
 
    // ---- la fila
-   int e = esperar_servidor(sid, base, &sesion);
+   int anuncios = 0;
+   int e = esperar_servidor(p->sid, p->base, &sesion, &anuncios);
    if (e != 0) {
       res = e > 0;
       goto cerrar;
    }
+   // el tiempo de la sesion corre desde aqui. Con anuncios es la cuenta gratis: una hora (consola, 10 dic 2026:
+   // GeForce NOW la cerro a los 3604 s)
+   p->desdeMs = gfn_ahora_ms();
+   p->limiteS = anuncios ? limite_gratis() : 0;
+   gfn_i_sesion(p->limiteS);
+   WHBLogPrintf("partida: %s", anuncios ? "hubo anuncios: cuenta gratis, la sesion dura 60 min"
+                                        : "sin anuncios: no se sabe cuanto dura la sesion");
    {
       Json *s = json_campo(sesion, "session");
+      anotar_campos(s);
       char real[128];
       servidor(s, real, sizeof(real));
-      if (real[0] && es_de_zona(base) && !es_de_zona(real)) {
+      if (real[0] && es_de_zona(p->base) && !es_de_zona(real)) {
          // el servidor asignado tambien contesta por la sesion: se le pregunta a el desde aqui
-         char *u = armar("https://%s/v2/session/%s", real, sid);
+         char *u = armar("https://%s/v2/session/%s", real, p->sid);
          RedRespuesta r2;
          cm_pedir("GET", u, NULL, &r2);
          Json *j2 = json_leer(r2.cuerpo);
@@ -926,17 +1251,13 @@ int partida_jugar(const char *appId, const char *nombre)
             sesion = j2;
             j2 = NULL;
             s = json_campo(sesion, "session");
-            snprintf(base, sizeof(base), "https://%s", real);
-            char otro[128];
-            servidor(s, otro, sizeof(otro));
-            if (otro[0]) {
-               snprintf(real, sizeof(real), "%s", otro);
-            }
+            snprintf(p->base, sizeof(p->base), "https://%s", real);
          }
          json_liberar(j2);
          red_liberar(&r2);
          free(u);
       }
+      snprintf(p->real, sizeof(p->real), "%s", real);
       Json *mon = json_elemento(json_campo(s, "monitorSettings"), 0);
       Json *lab = json_campo(s, "customHumanReadableLabels");
       char zona[64];
@@ -947,157 +1268,21 @@ int partida_jugar(const char *appId, const char *nombre)
       WHBLogPrintf("partida: servidor listo: %.0fx%.0f a %.0f fps, %s, gpu %s", json_numero(mon, "widthInPixels", 0),
                    json_numero(mon, "heightInPixels", 0), json_numero(mon, "framesPerSecond", 0), zona,
                    json_texto(s, "gpuType") ? json_texto(s, "gpuType") : "?");
+      leer_servidor(p, s);
+   }
+   json_liberar(sesion);
+   sesion = NULL;
 
-      // ---- senalizacion
-      char senal[300], signIn[512];
-      url_senal(s, real, senal, sizeof(senal));
-      ip_publica(real, sSenal.ip, sizeof(sSenal.ip));
-      char mip[16] = "";
-      int mpuerto = 0;
-      int hayMedios = medios(s, real, mip, sizeof(mip), &mpuerto);
-      uint32_t az;
-      rtc_azar(&az, sizeof(az));
-      snprintf(sSenal.nombre, sizeof(sSenal.nombre), "peer-%u", (unsigned)az);
-      sSenal.idLocal = 0;
-      sSenal.idRemoto = 1;
-      url_sign_in(senal, sid, sSenal.nombre, signIn, sizeof(signIn));
-      gfn_i_paso("Conectando con el servidor del juego...");
-      char *proto = armar("Sec-WebSocket-Protocol: x-nv-sessionid.%s", sid);
-      const char *cab[] = {proto, "Origin: " GFN_PLAY, "User-Agent: " RED_AGENTE, NULL};
-      char err[160];
-      sSenal.ws = ws_abrir(signIn, cab, err, sizeof(err));
-      free(proto);
-      if (!sSenal.ws) {
-         if (!gfn_i_dejar()) {
-            gfn_i_fin("No se pudo conectar con el servidor del juego", err);
-            res = 1;
-         }
-         goto cerrar;
+   // ---- jugar
+   {
+      int rc = conectar(p);
+      if (rc == P_CONECTADA) {
+         rc = jugar(p);
       }
-      sSenal.tLatido = gfn_ahora_ms();
-      WHBLogPrintf("partida: senalizacion abierta (IP del servidor %s)", sSenal.ip[0] ? sSenal.ip : "?");
-
-      // ---- la oferta
-      gfn_i_paso("Esperando la oferta de video...");
-      uint64_t desde = gfn_ahora_ms();
-      int pedida = 0;
-      while (!sSenal.oferta && !sSenal.fin[0] && !gfn_i_dejar()) {
-         uint64_t t = gfn_ahora_ms() - desde;
-         if (t > ESPERA_OFERTA_MS) {
-            break;
-         }
-         if (t > PEER_INFO_MS && !pedida) {
-            pedida = 1;
-            WHBLogPrint("partida: 10 s sin oferta: mando peer_info v2");
-            senal_peer_info_v2(&sSenal);
-         }
-         if (senal_atender(&sSenal, 50) < 0) {
-            break;
-         }
-      }
-      if (gfn_i_dejar()) {
-         goto cerrar;
-      }
-      if (!sSenal.oferta) {
-         gfn_i_fin("El servidor no mandó la oferta de video",
-                   sSenal.fin[0] ? sSenal.fin : T("No llegó en 30 s."));
-         res = 1;
-         goto cerrar;
-      }
-
-      // ---- la respuesta
-      gfn_i_paso("Conectando el video...");
-      char *oferta = arreglar_ip(sSenal.oferta, sSenal.ip);
-      PcOpciones op = {kbps, twcc};
-      int ok = oferta && stream_crear(oferta, &op, sRespuesta, sizeof(sRespuesta)) == 0;
-      char mid0[32];
-      primer_atributo(oferta ? oferta : "", "mid", mid0, sizeof(mid0));
-      free(oferta);
-      if (!ok) {
-         gfn_i_fin("No se pudo preparar la conexión de video",
-                   "No se pudo abrir el puerto UDP de la consola o la oferta no trae video H.264 (ver el registro).");
-         res = 1;
-         goto cerrar;
-      }
-      if (!mid0[0]) {
-         snprintf(mid0, sizeof(mid0), "0");
-      }
-      char *nvst = nvst_sdp(ancho, alto, fps, kbps);
-      char *qs = comillas(sRespuesta);
-      char *qn = comillas(nvst ? nvst : "");
-      char *resp = armar("{\"type\":\"answer\",\"sdp\":%s,\"nvstSdp\":%s}", qs ? qs : "\"\"", qn ? qn : "\"\"");
-      int env = resp ? senal_peer(&sSenal, resp) : -1;
-      free(nvst);
-      free(qs);
-      free(qn);
-      free(resp);
-      if (env != 0) {
-         gfn_i_fin("No se pudo conectar con el servidor del juego", T("No se pudo mandar la respuesta SDP."));
-         res = 1;
-         goto cerrar;
-      }
-      char lineas[4][160];
-      int n = stream_candidatos(lineas, 4);
-      for (int i = 0; i < n; i++) {
-         char *qc = comillas(lineas[i]);
-         char *c = armar("{\"candidate\":%s,\"sdpMid\":\"%s\",\"sdpMLineIndex\":0,\"usernameFragment\":\"%s\"}",
-                         qc ? qc : "\"\"", mid0, stream_ufrag());
-         if (c) {
-            senal_peer(&sSenal, c);
-         }
-         WHBLogPrintf("partida: candidato propio %s", lineas[i]);
-         free(c);
-         free(qc);
-      }
-      // los candidatos que ya llegaron, y la direccion de medios de CloudMatch si la dio
-      for (int i = 0; i < sSenal.nPend; i++) {
-         stream_candidato(sSenal.pend[i]);
-      }
-      sSenal.nPend = 0;
-      if (hayMedios) {
-         char c[160];
-         snprintf(c, sizeof(c), "candidate:1 1 UDP 2122260223 %s %d typ host", mip, mpuerto);
-         WHBLogPrintf("partida: candidato de CloudMatch (medios) %s:%d", mip, mpuerto);
-         stream_candidato(c);
-      }
-      if (stream_arrancar() != 0) {
-         gfn_i_fin("No se pudo empezar la transmisión", "No se pudo crear el hilo de la conexión.");
-         res = 1;
-         goto cerrar;
-      }
-      sSenal.conStream = 1;
-
-      // ---- jugando
-      int avisoSinCandidato = 0;
-      uint64_t inicio = gfn_ahora_ms();
-      while (!gfn_i_dejar()) {
-         senal_atender(&sSenal, 50);
-         char motivo[160];
-         StEstado st = stream_estado(motivo, sizeof(motivo));
-         if (st == ST_JUGANDO && !jugando) {
-            jugando = 1;
-            gfn_i_jugando();
-            WHBLogPrintf("partida: llego el video (%.1f s despues de la respuesta)",
-                         (double)(gfn_ahora_ms() - inicio) / 1000.0);
-         }
-         if (st == ST_TERMINO) {
-            gfn_i_fin(jugando ? "Terminó la partida" : "No se pudo conectar el video", motivo);
-            res = 1;
-            break;
-         }
-         if (sSenal.fin[0] && (strcmp(sSenal.fin, "peerRemoved") == 0 || strstr(sSenal.fin, "BYE"))) {
-            gfn_i_fin(jugando ? "Terminó la partida" : "No se pudo conectar el video", sSenal.fin);
-            res = 1;
-            break;
-         }
-         if (!jugando && !sSenal.remotos && !hayMedios && !avisoSinCandidato && gfn_ahora_ms() - inicio > 5000) {
-            avisoSinCandidato = 1;
-            WHBLogPrint("partida: 5 s sin candidatos del servidor");
-         }
-      }
-      if (!res) {
+      if (rc == P_DEJADA && p->jugando) {
          gfn_i_paso("Cerrando la partida...");
       }
+      res = rc == P_FIN;
    }
 
 cerrar:
@@ -1107,14 +1292,14 @@ cerrar:
    free(sSenal.oferta);
    sSenal.oferta = NULL;
    json_liberar(sesion);
-   if (sid[0]) {
+   if (p->sid[0]) {
       // primero a quien tiene la sesion; si no la conoce, a CloudMatch
-      const char *bases[2] = {base, cm};
+      const char *bases[2] = {p->base, cm};
       for (int i = 0; i < 2; i++) {
-         if (i == 1 && strcmp(base, cm) == 0) {
+         if (i == 1 && strcmp(p->base, cm) == 0) {
             break;
          }
-         char *u = armar("%s/v2/session/%s", bases[i], sid);
+         char *u = armar("%s/v2/session/%s", bases[i], p->sid);
          RedRespuesta d;
          cm_pedir("DELETE", u, NULL, &d);
          free(u);

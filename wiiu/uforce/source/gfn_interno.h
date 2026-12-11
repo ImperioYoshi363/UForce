@@ -18,5 +18,6 @@ void gfn_i_paso(const char *paso);   // sigue en GFN_PREPARANDO con este paso (s
 void gfn_i_fila(int lugar);          // lugar en la fila (0 = no hay fila)
 void gfn_i_lugar(const char *lugar); // donde quedo el servidor
 void gfn_i_jugando(void);            // GFN_JUGANDO
+void gfn_i_sesion(int limiteS);      // ya hay servidor: desde ahora corre la sesion (limiteS: 0 = no se sabe)
 // GFN_FIN_JUEGO: que paso y el detalle (los dos se traducen con T si estan en la tabla).
 void gfn_i_fin(const char *error, const char *detalle);

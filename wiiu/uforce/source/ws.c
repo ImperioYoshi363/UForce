@@ -87,7 +87,8 @@ static int mandar_todo(Ws *w, const uint8_t *d, size_t n)
    return 0;
 }
 
-// Lee todo lo que ya llego, sin esperar. 1 si llego algo, 0 si nada, -1 si se cerro o fallo.
+// Lee todo lo que ya llego, sin esperar. 1 si llego algo, 0 si nada, -1 si se cerro o fallo. Si llego algo y luego
+// el cierre, da 1 (y queda cerrado): lo ultimo que mando el servidor antes de cerrar tambien se lee.
 static int leer(Ws *w)
 {
    int algo = 0;
@@ -105,12 +106,12 @@ static int leer(Ws *w)
       if (r != CURLE_OK) {
          snprintf(w->motivo, sizeof(w->motivo), "error al recibir: %s", curl_easy_strerror(r));
          w->cerrado = 1;
-         return -1;
+         return algo ? 1 : -1;
       }
       if (n == 0) {
          snprintf(w->motivo, sizeof(w->motivo), "el servidor cerró la conexión");
          w->cerrado = 1;
-         return -1;
+         return algo ? 1 : -1;
       }
       w->nrx += n;
       algo = 1;

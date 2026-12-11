@@ -53,6 +53,9 @@ typedef struct
    char juego[96];    // el nombre del juego
    int fila;          // GFN_PREPARANDO: lugar en la fila (0 = no hay fila)
    char lugarJuego[64]; // donde quedo el servidor ("NP-DAL-05, Dallas"; "" hasta saberlo)
+   uint64_t sesionDesdeMs; // cuando GeForce NOW dio el servidor (gfn_ahora_ms; 0 = todavia no): de aqui corre el
+                           // tiempo de la sesion
+   int limiteS;            // lo que dura la sesion, si se sabe (cuenta gratis: 3600); 0 = no se sabe
    int numJuegos;
    GfnJuego juegos[GFN_MAX_JUEGOS];
 } GfnInfo;

@@ -14,6 +14,11 @@ conecta a nada fuera de esta PC.
   saludo por input_channel_v1 (0e 02 03 00) y lo que la app manda por ahi (latidos y el estado del control, version 3,
   con la secuencia de prueba de prueba_partida.c) y ordenes de vibracion en las formas que se conocen, que (como
   el servidor de verdad, segun CloudNow) solo salen si la app dijo que el control vibra (tipo 13 = 1)
+- fase 4: avisos del tiempo por control_channel (timerNotification en sus dos formas y SESSION_LENGTH_TIMER) y la
+  conexion que se cae a media partida, que no se reconecta (NVIDIA cerraria la sesion 180 s despues): el video deja
+  de llegar (la app espera y termina), la red de la app se corta 10 s (el video vuelve solo), NVIDIA suelta a la
+  app que no habla (cierra la senalizacion: termina), el servidor termina la partida (exitMessage) o cierra la
+  conexion sin avisar
 
   python -I tools/pc/probar_fase2.py [VIDEO.h264]        (antes: bash tools/pc/build.sh)
 """
@@ -81,6 +86,27 @@ MANDO_2 = (0x2000 | 0x8000 | 0x0001, 255, 0, 0, 0, -12000, 20000)
 SUELTO = (0, 0, 0, 0, 0, 0, 0)
 
 
+# control_channel: los avisos del tiempo en las dos formas que se conocen y SESSION_LENGTH_TIMER (dos veces: la app
+# anota solo el primero). La forma de SESSION_LENGTH_TIMER es la real (consola, 10 dic 2026): customMessage -> data ->
+# messageType, tracingData y timerData; lo que va dentro de timerData todavia no se sabe (aqui, inventado, con un
+# objeto adentro y una lista de objetos para revisar que el resumen entra en ellos)
+def largo(falta_ms):
+    # como el de la consola (10 dic 2026)
+    return json.dumps({"customMessage": json.dumps({
+        "messageType": "SESSION_LENGTH_TIMER", "messageRecipient": "GFN_CLIENT_UI",
+        "data": json.dumps({"messageType": "SESSION_LENGTH_TIMER", "tracingData": {"traceId": "f" * 32},
+                            "timerData": {"timerType": "DEFAULT", "presentDurationMS": 0,
+                                          "beforeEventMS": falta_ms}})})})
+
+
+AVISOS = [json.dumps({"timerNotification": {"code": 1, "secondsLeft": 300}}),
+          json.dumps({"type": "timerNotification", "code": 6, "secondsLeft": 45}),
+          largo(3599892), largo(250500)]
+SESION_LARGO = ["stream: SESSION_LENGTH_TIMER: messageType=SESSION_LENGTH_TIMER, timerData.timerType=DEFAULT, "
+                "timerData.presentDurationMS=0, timerData.beforeEventMS=3599892",
+                "stream: SESSION_LENGTH_TIMER 2: DEFAULT, beforeEventMS 250500, presentDurationMS 0"]
+
+
 def lan_ip():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.connect(("192.0.2.1", 9))  # UDP connect no manda nada
@@ -105,7 +131,8 @@ def nuevo_caso(caso):
                pong=False, hb=0, peer_info_v2=None, respuesta=None, nvst=None, cand_cliente=[], canales=[],
                remb=[], twcc=[], tw_enviados={}, tw_seq=0, tirados=set(), rtx_salidos=0, pt_video=None,
                ssrc_video=None, problemas=[], fin_ws=None, oferta=None, entrada=[], entrada_otros=[],
-               t_saludo=None)
+               t_saludo=None, resumes=[], sign_ins=[], cortado=None, gets_jugando=[], senal_cerrada=None,
+               cierres=[], despedidas=[])
 
 
 def mal(que):
@@ -223,7 +250,10 @@ def sesion(status, paso=1, lugar=0, anuncios=False, lista=False):
                   "customHumanReadableLabels": {"zone": "NP-FALSA-01", "metroRegion": "Local"}, "gpuType": "falsa",
                   "connectionInfo": [{"usage": 14, "ip": IP, "port": 443,
                                       "resourcePath": f"ws://{IP}:{WS_PORT}/nvst/"}],
-                  "iceServerConfiguration": {"iceServers": []}})
+                  "iceServerConfiguration": {"iceServers": []},
+                  # campos que tambien trae la sesion real (lo de adentro, inventado)
+                  "sessionControlInfo": {"maxSessionSec": 3600, "politica": {"nombre": "FREE"}},
+                  "userIdleWarningTimeoutInMs": 900000})
     else:
         s["connectionInfo"] = [{"usage": 14, "ip": ".cloudmatchbeta.nvidiagrid.net", "port": 443,
                                 "resourcePath": "/nvst/"}]
@@ -301,6 +331,10 @@ class Falso2(f1.Falso):
                 if len(VIO["posts"]) == 1:
                     return self.responder(503, {"requestStatus": {"statusCode": 0}})  # se reintenta
                 return self.responder(200, sesion(1, 1, 5, anuncios=True))
+            if self.command == "GET" and u.path == f"/cloudmatch/v2/session/{SID}" and VIO["ws"]:
+                # ya se esta jugando: la app no deberia preguntar por la sesion (ya no reconecta)
+                VIO["gets_jugando"].append(time.monotonic())
+                return self.responder(200, sesion(3, lista=True))
             if self.command == "GET" and u.path == f"/cloudmatch/v2/session/{SID}":
                 VIO["polls"] += 1
                 n = VIO["polls"]
@@ -316,6 +350,9 @@ class Falso2(f1.Falso):
                     b = json.loads(cuerpo)
                 except Exception:  # noqa: BLE001
                     b = {}
+                if b.get("action") == 2:
+                    VIO["resumes"].append(b)  # RESUME: la app ya no lo manda
+                    return self.responder(200, sesion(6))
                 VIO["puts"].append(b)
                 a = (b.get("adUpdates") or [{}])[0]
                 if b.get("action") != 6 or a.get("adId") != "ad-1" or a.get("adAction") != 5:
@@ -323,7 +360,8 @@ class Falso2(f1.Falso):
                 return self.responder(200, sesion(1, 1, 5))
             if self.command == "DELETE" and u.path.startswith("/cloudmatch/v2/session/"):
                 VIO["deletes"].append(u.path.rsplit("/", 1)[-1])
-                VIO.setdefault("t_delete", time.monotonic())
+                if u.path.rsplit("/", 1)[-1] == SID:
+                    VIO["t_borrada"] = time.monotonic()  # la de la partida (no las viejas del principio)
                 return self.responder(200, {"requestStatus": {"statusCode": 1}})
             mal(f"ruta desconocida {que}")
             return self.responder(404, {})
@@ -489,6 +527,7 @@ def seccion(sdp, tipo, n=0):
 
 async def sesion_ws(reader, writer):
     VIO["ws"] += 1
+    numero = VIO["ws"]
     VIO["ws_t0"] = time.monotonic()
     cabeza = (await reader.readuntil(b"\r\n\r\n")).decode()
     pedido = cabeza.split("\r\n")[0]
@@ -499,6 +538,7 @@ async def sesion_ws(reader, writer):
     if url.path != "/nvst/sign_in" or q.get("version") != ["3.0"] or q.get("peer_role") != ["1"] \
             or q.get("pairing_id") != [SID] or not re.fullmatch(r"peer-\d+", (q.get("peer_id") or [""])[0]):
         mal(f"sign_in: {pedido}")
+    VIO["sign_ins"].append((q.get("peer_id", [""])[0], q.get("reconnect", [None])[0]))
     if cab.get("sec-websocket-protocol") != f"x-nv-sessionid.{SID}":
         mal(f"Sec-WebSocket-Protocol {cab.get('sec-websocket-protocol')!r}")
     if cab.get("origin") != "https://play.geforcenow.com" or "Chrome/" not in cab.get("user-agent", ""):
@@ -532,6 +572,7 @@ async def sesion_ws(reader, writer):
     pc = None
     cands = []
     latidos = None
+    mudo = [False]  # la conexion se "cayo": no sale nada mas por ella
 
     async def latir():
         while True:
@@ -540,11 +581,20 @@ async def sesion_ws(reader, writer):
 
     latidos = asyncio.ensure_future(latir())
     tareas = []
-    if not CASO.get("sin_oferta"):
+    sin_oferta = CASO.get("sin_oferta")
+    if not sin_oferta:
         pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         pc.addTransceiver(PistaAudio(), direction="sendonly")  # el sonido del juego
         emisor = pc.addTrack(Pista(leer_aus(VIDEO)))
-        pc.createDataChannel("control_channel")
+        cerrando = [False]  # el que cierra es el falso (no la app)
+
+        # con BUNDLE el transporte que se usa no es el del emisor: se mira la conexion entera (aiortc la cierra sola
+        # cuando el otro lado cierra su DTLS con close_notify)
+        @pc.on("connectionstatechange")
+        def al_estado():
+            if pc.connectionState == "closed" and not cerrando[0]:
+                VIO["despedidas"].append(numero)  # la app se despidio por DTLS
+        ctrl = pc.createDataChannel("control_channel")
         pc.addTransceiver("audio", direction="recvonly")  # el microfono: la app lo deja inactivo
         recibir_rtcp = emisor._handle_rtcp_packet
 
@@ -582,6 +632,7 @@ async def sesion_ws(reader, writer):
             op, data = await leer_cuadro_ws(reader)
             if op == 8:
                 VIO["fin_ws"] = "close"
+                VIO["cierres"].append(numero)
                 break
             if op == 10:
                 VIO["pong"] = True
@@ -620,6 +671,8 @@ async def sesion_ws(reader, writer):
                 azar = random.Random(7)
 
                 async def mandar_con_perdida(data):
+                    if mudo[0]:
+                        return
                     if not is_rtcp(data):
                         pt = data[1] & 0x7F
                         if pt == VIO["pt_video"] and azar.random() < PERDIDA:
@@ -631,6 +684,44 @@ async def sesion_ws(reader, writer):
                 trans._send_rtp = mandar_con_perdida
                 for c in cands[1:]:
                     peer_msg(json.dumps({"candidate": c, "sdpMid": "0", "sdpMLineIndex": 0}))
+                if CASO.get("avisos") and numero == 1:
+                    async def avisar():
+                        while ctrl.readyState != "open":
+                            await asyncio.sleep(0.1)
+                        await asyncio.sleep(1.0)
+                        for m in AVISOS:
+                            ctrl.send(m)
+                            await asyncio.sleep(0.2)
+                    tareas.append(asyncio.ensure_future(avisar()))
+                if CASO.get("cierra_senal_tras"):
+                    async def soltar_app():
+                        # como NVIDIA: si la app deja de hablar (ni el control por input_channel_v1) tanto, suelta
+                        # al jugador: cierra la senalizacion y la conexion (consola, 10 dic 2026: a los 16 s)
+                        while not VIO["entrada"]:
+                            await asyncio.sleep(0.1)
+                        while time.monotonic() - VIO["entrada"][-1][0] < CASO["cierra_senal_tras"]:
+                            await asyncio.sleep(0.1)
+                        print("[falso] NVIDIA: la app no habla: cierra la senalizacion y la conexion", flush=True)
+                        VIO["senal_cerrada"] = time.monotonic()
+                        await pc.close()
+                        writer.close()
+                    tareas.append(asyncio.ensure_future(soltar_app()))
+                if CASO.get("corte_tras") and numero == 1:
+                    async def cortar():
+                        await asyncio.sleep(CASO["corte_tras"])
+                        if CASO["corte"] == "fin":
+                            ctrl.send(json.dumps({"exitMessage": {"code": 0, "reason": "falso"}}))
+                            await asyncio.sleep(0.3)
+                        VIO["cortado"] = time.monotonic()
+                        if CASO["corte"] == "mudo":
+                            # como el Wi-Fi que se cae: el video y el sonido dejan de llegar, sin aviso
+                            print("[falso] streamer: deja de mandar (la conexion se cayo)", flush=True)
+                            mudo[0] = True
+                            return
+                        print("[falso] streamer: cierra la conexion", flush=True)
+                        await pc.close()
+                        writer.close()
+                    tareas.append(asyncio.ensure_future(cortar()))
                 if CASO.get("bye_tras"):
                     async def adios():
                         await asyncio.sleep(CASO["bye_tras"])
@@ -645,6 +736,9 @@ async def sesion_ws(reader, writer):
     for t in tareas:
         t.cancel()
     if pc:
+        if CASO.get("corte") == "mudo":
+            await asyncio.sleep(1.0)  # que llegue la despedida de la conexion vieja, si la app la manda
+        cerrando[0] = True
         await pc.close()
     writer.close()
 
@@ -682,6 +776,8 @@ def correr(base, carpeta, caso, juego, modo, *args):
     t0 = time.monotonic()
     # UFORCE_SOLO_LOCAL: plat_pc.c no resuelve nombres de afuera (la app no le pregunta al STUN de Google)
     entorno = dict(os.environ, PATH=f1.UCRT64 + os.pathsep + os.environ.get("PATH", ""), UFORCE_SOLO_LOCAL="1")
+    # sin video y con la senalizacion abierta, la app espera hasta 20 s a que vuelva solo; en la prueba, 8 s
+    entorno.setdefault("UFORCE_ESPERA_VUELTA_MS", "8000")
     p = subprocess.run([EXE, base, carpeta, juego, modo, *args], capture_output=True, timeout=240, env=entorno)
     out = p.stdout.decode("utf-8", "replace")
     err = p.stderr.decode("utf-8", "replace")
@@ -998,6 +1094,10 @@ def main():
         revisar("la pantalla muestra el lugar en la fila: 5 y luego 3",
                 [int(l.split("fila ")[1].split(" ")[0]) for l in lineas(out, "ESTADO PREPARANDO")
                  if "En la fila" in l] == [5, 3], "\n      " + "\n      ".join(lineas(out, "ESTADO PREPARANDO")))
+        revisar("al registro: lo sencillo de sessionControlInfo y userIdleWarningTimeoutInMs",
+                "partida: sessionControlInfo: maxSessionSec=3600, politica.nombre=FREE" in err
+                and "partida: userIdleWarningTimeoutInMs 900000" in err,
+                str([l for l in err.splitlines() if "sessionControlInfo" in l or "userIdle" in l]))
         revisar("donde quedo el servidor: NP-FALSA-01, Local",
                 any(l.endswith("lugar NP-FALSA-01, Local") for l in lineas(out, "ESTADO JUGANDO")),
                 str(lineas(out, "ESTADO JUGANDO")))
@@ -1093,6 +1193,128 @@ def main():
         fin = lineas(out, "ESTADO FIN")
         revisar("'El servidor no mandó la oferta de video' / 'No llegó en 30 s.'",
                 fin == ["ESTADO FIN | fortnite | El servidor no mandó la oferta de video | No llegó en 30 s."], str(fin))
+        revisar("borra la sesion", VIO["deletes"][-1:] == [SID], str(VIO["deletes"]))
+
+        print("5. avisos del tiempo y, a los 3 s, el video deja de llegar (la senalizacion sigue): espera 8 s y termina")
+        rc, out, err, dur = correr(base, sd, {"app": "100013111", "avisos": True, "corte_tras": 3.0,
+                                              "corte": "mudo"}, "fortnite", "fin")
+        comunes(rc, out, err)
+        revisar("hubo anuncios: cuenta gratis, la sesion dura 3600 s", lineas(out, "LIMITE") == ["LIMITE 3600 s"],
+                str(lineas(out, "LIMITE")))
+        revisar("los dos avisos del tiempo llegan a la pantalla (codigo 1, 300 s; codigo 6, 45 s)",
+                lineas(out, "AVISO TIEMPO") == ["AVISO TIEMPO codigo 1 | 300 s", "AVISO TIEMPO codigo 6 | 45 s"],
+                str(lineas(out, "AVISO TIEMPO")))
+        largos = [l for l in err.splitlines() if "stream: SESSION_LENGTH_TIMER" in l]
+        revisar("SESSION_LENGTH_TIMER al registro: el primero con sus campos sencillos, el segundo en corto",
+                len(largos) == 2 and all(l.endswith(e) for l, e in zip(largos, SESION_LARGO)), str(largos))
+        revisar("lo que falta (beforeEventMS) llega a la pantalla: 3599 s y luego 250 s",
+                lineas(out, "FALTA") == ["FALTA 3599 s", "FALTA 250 s"], str(lineas(out, "FALTA")))
+        espera = [l for l in err.splitlines() if "partida: 3 s sin video: se espera hasta 8 s a que vuelva por la "
+                  "misma conexion" in l]
+        revisar("a los 3 s sin video anota que espera (hasta 8 s: la senalizacion sigue abierta)", len(espera) == 1,
+                str(espera))
+        fin = lineas(out, "ESTADO FIN")
+        revisar("'Terminó la partida' / 'Se perdió la conexión: no llegó video en 8 s.'",
+                fin == ["ESTADO FIN | fortnite | Terminó la partida | Se perdió la conexión: no llegó video en 8 s."],
+                str(fin))
+        td = VIO.get("t_borrada")
+        revisar("termina y borra la sesion entre 8 y 13 s despues del corte",
+                VIO["cortado"] and td and 8 <= td - VIO["cortado"] <= 13 and VIO["deletes"][-1:] == [SID],
+                f"{td - VIO['cortado']:.1f} s" if VIO["cortado"] and td else f"{td} {VIO['deletes']}")
+        revisar("no reconecta: una sola senalizacion, sin preguntar por la sesion ni RESUME",
+                VIO["ws"] == 1 and not VIO["gets_jugando"] and not VIO["resumes"] and "no se reconecta" in err,
+                f"{VIO['ws']} {len(VIO['gets_jugando'])} {len(VIO['resumes'])}")
+        ps = pasos(err)
+        tras = ps[ps.index("Conectando el video...") + 1:] if "Conectando el video..." in ps else ps
+        revisar("ningun paso despues de conectar el video (ni 'Reconectando...')", tras == [], str(tras))
+        revisar("al terminar se despide (close en la senalizacion)", VIO["cierres"] == [1], str(VIO["cierres"]))
+
+        print("5b. la app corta su red 10 s a los 2 s de video (corte= de ajustes.txt): el video vuelve solo")
+        os.environ["UFORCE_CORTE_S"] = "2"
+        os.environ["UFORCE_ESPERA_VUELTA_MS"] = "20000"
+        try:
+            rc, out, err, dur = correr(base, sd, {"app": "100013111"}, "fortnite", "jugar", "20")
+        finally:
+            del os.environ["UFORCE_CORTE_S"]
+            del os.environ["UFORCE_ESPERA_VUELTA_MS"]
+        comunes(rc, out, err)
+        pr = [l for l in err.splitlines() if "stream: PRUEBA (corte=2 en ajustes.txt): la red se corta 10 s" in l]
+        revisar("al registro: el corte de prueba (10 s), una sola vez", len(pr) == 1, str(pr))
+        ls = [l for l in err.splitlines() if "se espera hasta 20 s" in l or "volvio solo tras" in l
+              or "volvio a contestar el consentimiento" in l]
+        # (las lineas de rtc: llevan otro reloj: el orden entre ellas y las de partida: no se compara)
+        revisar("a los 3 s sin video espera; el servidor vuelve a contestar y el video vuelve solo",
+                len(ls) == 3 and "se espera hasta 20 s" in ls[0]
+                and sum("volvio solo tras" in l for l in ls) == 1
+                and sum("volvio a contestar" in l for l in ls) == 1, str(ls))
+        revisar("sin dar la conexion por perdida: una sola senalizacion, sin preguntar por la sesion",
+                VIO["ws"] == 1 and not VIO["gets_jugando"] and "la conexion se perdio" not in err,
+                f"{VIO['ws']} {len(VIO['gets_jugando'])}")
+        c = lineas(out, "CUADROS")
+        revisar("sigue el video hasta que se deja (CUADROS al final)", bool(c), str(c))
+        revisar("al dejar se despide y borra la sesion", VIO["cierres"] == [1] and VIO["deletes"][-1:] == [SID],
+                f"{VIO['cierres']} {VIO['deletes']}")
+
+        print("5c. la red de la app se corta y NVIDIA la suelta (a los 4 s sin oirla; la consola: 16 s): termina")
+        os.environ["UFORCE_CORTE_S"] = "2"
+        try:
+            rc, out, err, dur = correr(base, sd, {"app": "100013111", "cierra_senal_tras": 4.0}, "fortnite", "fin")
+        finally:
+            del os.environ["UFORCE_CORTE_S"]
+        comunes(rc, out, err)
+        fin = lineas(out, "ESTADO FIN")
+        revisar("'Terminó la partida' / 'Se perdió la conexión...'",
+                len(fin) == 1 and fin[0].startswith("ESTADO FIN | fortnite | Terminó la partida | Se perdió la conexión"),
+                str(fin))
+        cerrada = [l for l in err.splitlines() if "partida: la senalizacion se cerro" in l]
+        revisar("ve que se cerro la senalizacion", len(cerrada) == 1, str(cerrada))
+        td = VIO.get("t_borrada")
+        sc = VIO["senal_cerrada"]
+        revisar("sin la senalizacion espera menos (12 s sin video): borra la sesion antes de 12 s de cerrada",
+                sc and td and 0 < td - sc < 12, f"{td - sc:.1f} s" if sc and td else f"{sc} {td}")
+        revisar("no reconecta: una sola senalizacion, sin preguntar por la sesion ni RESUME",
+                VIO["ws"] == 1 and not VIO["gets_jugando"] and not VIO["resumes"],
+                f"{VIO['ws']} {len(VIO['gets_jugando'])} {len(VIO['resumes'])}")
+        revisar("borra la sesion", VIO["deletes"][-1:] == [SID], str(VIO["deletes"]))
+
+        print("6. el servidor termina la partida (exitMessage) y cierra: no se reconecta")
+        rc, out, err, dur = correr(base, sd, {"app": "100013111", "corte_tras": 3.0, "corte": "fin"},
+                                   "fortnite", "fin")
+        comunes(rc, out, err)
+        fin = lineas(out, "ESTADO FIN")
+        revisar("'Terminó la partida' / 'GeForce NOW terminó la sesión.'",
+                fin == ["ESTADO FIN | fortnite | Terminó la partida | GeForce NOW terminó la sesión."], str(fin))
+        revisar("ni pregunta por la sesion, ni RESUME, ni otra senalizacion",
+                not VIO["gets_jugando"] and not VIO["resumes"] and VIO["ws"] == 1,
+                f"{len(VIO['gets_jugando'])} {len(VIO['resumes'])} {VIO['ws']}")
+        revisar("borra la sesion", VIO["deletes"][-1:] == [SID], str(VIO["deletes"]))
+
+        print("6b. lo mismo cuando ya se cumplio la hora de la cuenta gratis (acortada a 4 s): lo dice")
+        os.environ["UFORCE_LIMITE_S"] = "4"
+        try:
+            rc, out, err, dur = correr(base, sd, {"app": "100013111", "corte_tras": 3.0, "corte": "fin"},
+                                       "fortnite", "fin")
+        finally:
+            del os.environ["UFORCE_LIMITE_S"]
+        comunes(rc, out, err)
+        fin = lineas(out, "ESTADO FIN")
+        revisar("'Terminó la partida' / 'Se acabó la hora de juego de la cuenta gratis.'",
+                fin == ["ESTADO FIN | fortnite | Terminó la partida | Se acabó la hora de juego de la cuenta gratis."],
+                str(fin))
+        cerro = [l for l in err.splitlines() if "partida: GeForce NOW cerro la sesion a los" in l]
+        revisar("al registro: a cuantos segundos cerro", len(cerro) == 1, str(cerro))
+
+        print("7. el servidor cierra la conexion sin BYE ni exitMessage: termina sin preguntar ni reconectar")
+        rc, out, err, dur = correr(base, sd, {"app": "100013111", "corte_tras": 3.0, "corte": "cierra"},
+                                   "fortnite", "fin")
+        comunes(rc, out, err)
+        fin = lineas(out, "ESTADO FIN")
+        revisar("'Terminó la partida' / 'Se perdió la conexión: ...'",
+                len(fin) == 1 and fin[0].startswith("ESTADO FIN | fortnite | Terminó la partida | Se perdió la conexión: "),
+                str(fin))
+        revisar("sin preguntar por la sesion, sin RESUME ni otra senalizacion",
+                not VIO["gets_jugando"] and not VIO["resumes"] and VIO["ws"] == 1,
+                f"{len(VIO['gets_jugando'])} {len(VIO['resumes'])} {VIO['ws']}")
         revisar("borra la sesion", VIO["deletes"][-1:] == [SID], str(VIO["deletes"]))
     finally:
         srv.shutdown()

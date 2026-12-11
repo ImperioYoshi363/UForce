@@ -1009,6 +1009,15 @@ void gfn_i_lugar(const char *lugar)
    OSUnlockMutex(&sMutex);
 }
 
+void gfn_i_sesion(int limiteS)
+{
+   OSLockMutex(&sMutex);
+   sInfo.sesionDesdeMs = gfn_ahora_ms();
+   sInfo.limiteS = limiteS;
+   sInfo.version++;
+   OSUnlockMutex(&sMutex);
+}
+
 void gfn_i_jugando(void)
 {
    OSLockMutex(&sMutex);
@@ -1131,6 +1140,8 @@ void gfn_jugar(int indice, int variante)
    snprintf(sInfo.paso, sizeof(sInfo.paso), "%s", T("Preparando..."));
    sInfo.error[0] = sInfo.detalle[0] = sInfo.lugarJuego[0] = 0;
    sInfo.fila = 0;
+   sInfo.sesionDesdeMs = 0;
+   sInfo.limiteS = 0;
    sInfo.version++;
    OSUnlockMutex(&sMutex);
    sDejar = 0;

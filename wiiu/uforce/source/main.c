@@ -40,7 +40,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#define VERSION "0.3"
+#define VERSION "0.4"
 #define CARPETA_APP "fs:/vol/external01/wiiu/uforce"
 #define ARCHIVO_SALIDA CARPETA_APP "/salida.txt"
 
@@ -72,6 +72,7 @@
 #define TECLADO_Y  372.0f
 
 #define SALIR_MS 1500 // mantener - y + para dejar de jugar
+#define SIN_VIDEO_AVISO_MS 3000 // la imagen detenida tanto: se avisa que la conexion se corto
 
 enum
 {
@@ -122,6 +123,8 @@ typedef struct
    uint64_t jugandoDesde;
    uint64_t salirDesde; // desde cuando se mantienen - y + (0 = no)
    int verEstad;        // el boton Numeros del GamePad: numeros de la conexion encima del video
+   uint64_t finServidorMs; // cuando se acaba la sesion segun el ultimo aviso de GeForce NOW (0 = no hubo)
+   int avisosTiempo;       // avisos propios ya mostrados: 1 = el de 5 minutos, 2 = el del ultimo minuto
 } Ui;
 
 typedef struct
@@ -152,6 +155,77 @@ static void avisar(const char *msg, uint32_t ms)
 {
    snprintf(sUi.aviso, sizeof(sUi.aviso), "%s", msg);
    sUi.avisoHasta = gfn_ahora_ms() + ms;
+}
+
+// ---------------------------------------------------------------- el tiempo de la sesion
+
+// Lo que le queda a la sesion en ms: lo que dijo GeForce NOW la ultima vez (SESSION_LENGTH_TIMER o timerNotification)
+// o, si no dijo, lo que dura la de la cuenta gratis desde que se dio el servidor. -1 si no se sabe.
+static int64_t tiempo_restante(uint64_t ahora)
+{
+   if (sUi.finServidorMs) {
+      return (int64_t)sUi.finServidorMs - (int64_t)ahora;
+   }
+   if (sInfo.limiteS > 0 && sInfo.sesionDesdeMs) {
+      return (int64_t)sInfo.sesionDesdeMs + (int64_t)sInfo.limiteS * 1000 - (int64_t)ahora;
+   }
+   return -1;
+}
+
+static void texto_quedan(char *l, size_t n, int64_t ms)
+{
+   if (ms < 0) {
+      snprintf(l, n, "%s", T("La sesión de GeForce NOW está por terminar"));
+   } else if (ms >= 120000) {
+      snprintf(l, n, T("Quedan %d minutos de sesión"), (int)((ms + 59999) / 60000));
+   } else {
+      snprintf(l, n, T("Quedan %d segundos de sesión"), (int)((ms + 999) / 1000));
+   }
+}
+
+// Los avisos del tiempo: los de GeForce NOW (timerNotification) en cuanto llegan y, si se sabe cuanto queda, uno a
+// los 5 minutos y otro en el ultimo minuto (los que GeForce NOW ya dio no se repiten).
+static void avisos_tiempo(uint64_t ahora)
+{
+   int codigo, seg;
+   char l[160];
+   uint32_t falta;
+   if (stream_tomar_falta(&falta)) {
+      // SESSION_LENGTH_TIMER (consola, 10 dic 2026: beforeEventMS 3599892 a los 7 s de darse el servidor). Manda
+      // sobre la cuenta propia y sirve tambien sin anuncios (cuentas de pago); no se muestra aviso.
+      sUi.finServidorMs = ahora + falta;
+      WHBLogPrintf("ui: GeForce NOW dice que a la sesion le quedan %u s", (unsigned)(falta / 1000));
+   }
+   if (stream_tomar_aviso_tiempo(&codigo, &seg)) {
+      if (codigo == 4) {
+         snprintf(l, sizeof(l), "%s", T("GeForce NOW no ve actividad: mueve el control para no perder la sesión"));
+      } else {
+         if (seg >= 0) {
+            sUi.finServidorMs = ahora + (uint64_t)seg * 1000;
+            sUi.avisosTiempo |= seg <= 330 ? 1 : 0;
+            sUi.avisosTiempo |= seg <= 90 ? 3 : 0;
+         }
+         texto_quedan(l, sizeof(l), seg >= 0 ? (int64_t)seg * 1000 : -1);
+      }
+      WHBLogPrintf("ui: aviso del tiempo (de GeForce NOW): %s", l);
+      avisar(l, 10000);
+      return;
+   }
+   int64_t q = tiempo_restante(ahora);
+   if (q <= 0) {
+      return;
+   }
+   if (q <= 60000 && !(sUi.avisosTiempo & 2)) {
+      sUi.avisosTiempo |= 3;
+      texto_quedan(l, sizeof(l), q);
+      WHBLogPrintf("ui: aviso del tiempo: %s", l);
+      avisar(l, 10000);
+   } else if (q <= 5 * 60000 && !(sUi.avisosTiempo & 1)) {
+      sUi.avisosTiempo |= 1;
+      texto_quedan(l, sizeof(l), q);
+      WHBLogPrintf("ui: aviso del tiempo: %s", l);
+      avisar(l, 10000);
+   }
 }
 
 // ---------------------------------------------------------------- video
@@ -983,36 +1057,61 @@ static void encima_del_video(void)
    if (sDrc && sInfo.estado == GFN_JUGANDO) {
       botones_tactiles();
    }
+   // la imagen se quedo detenida: la conexion se corto y partida.c espera a que vuelva sola (hasta unos 20 s)
+   StSalud sa;
+   stream_salud(&sa);
+   if (sVideo.cuadro && sInfo.estado == GFN_JUGANDO && sa.sinVideoMs >= SIN_VIDEO_AVISO_MS && !sUi.salirDesde) {
+      gpu_rect(190, 300, 900, 110, 0x000000, 0.8f);
+      texto_centrado(640, 316, 28, AMARILLO, T("La conexión se cortó. Esperando a que vuelva..."));
+      puntos(640, 370);
+   }
+   int64_t quedan = tiempo_restante(ahora);
+   if (quedan > 0 && quedan <= 60000) {
+      char l[96];
+      snprintf(l, sizeof(l), T("La sesión termina en %d s"), (int)((quedan + 999) / 1000));
+      gpu_rect(900, 16, 364, 44, 0x000000, 0.7f);
+      texto_centrado(1082, 24, 24, AMARILLO, l);
+   }
    if (sUi.verEstad) {
       PcEstad s;
       uint32_t cola, desbordes;
       stream_estad(&s, &cola, &desbordes);
       char l[160];
-      gpu_rect(16, 16, 660, 240, 0x000000, 0.65f);
-      snprintf(l, sizeof(l), "%.0f fps   decodificar %.1f ms (máx %.1f)   errores %u", sVideo.fps,
+      gpu_rect(16, 16, 660, 270, 0x000000, 0.65f);
+      snprintf(l, sizeof(l), T("%.0f fps   decodificar %.1f ms (máx %.1f)   errores %u"), sVideo.fps,
                sVideo.msDecodificar, sVideo.msMax, (unsigned)sVideo.errores);
       texto(28, 24, 20, BLANCO, l);
-      snprintf(l, sizeof(l), "%.1f Mbps   paquetes %u   tirados %u   NACK %u (recuperados %u)", sVideo.mbps,
+      snprintf(l, sizeof(l), T("%.1f Mbps   paquetes %u   tirados %u   NACK %u (recuperados %u)"), sVideo.mbps,
                (unsigned)s.paqVideo, (unsigned)s.tirados, (unsigned)s.nacks, (unsigned)s.recuperados);
       texto(28, 54, 20, BLANCO, l);
-      snprintf(l, sizeof(l), "RTX %u (relleno %u)   transport-cc %u   PLI %u", (unsigned)s.rtx,
+      snprintf(l, sizeof(l), T("RTX %u (relleno %u)   transport-cc %u   PLI %u"), (unsigned)s.rtx,
                (unsigned)s.rtxRelleno, (unsigned)s.twcc, (unsigned)s.plis);
       texto(28, 84, 20, BLANCO, l);
-      snprintf(l, sizeof(l), "ida y vuelta %u ms   cola %u   desbordes %u", (unsigned)s.rttMs, (unsigned)cola,
+      snprintf(l, sizeof(l), T("ida y vuelta %u ms   cola %u   desbordes %u"), (unsigned)s.rttMs, (unsigned)cola,
                (unsigned)desbordes);
       texto(28, 114, 20, BLANCO, l);
       StEstadExtra x;
       stream_estad_extra(&x);
-      snprintf(l, sizeof(l), "audio %s   paquetes %u   perdidos %u   colchón %u ms",
-               x.audio.activo ? "tocando" : "callado", (unsigned)x.audio.paquetes, (unsigned)x.audio.perdidos,
+      snprintf(l, sizeof(l), T("audio %s   paquetes %u   perdidos %u   colchón %u ms"),
+               x.audio.activo ? T("tocando") : T("callado"), (unsigned)x.audio.paquetes, (unsigned)x.audio.perdidos,
                (unsigned)x.audio.profundidadMs);
       texto(28, 144, 20, BLANCO, l);
-      snprintf(l, sizeof(l), "control v%d   informes %u (esperaron %u)   vibraciones %u", x.version,
+      snprintf(l, sizeof(l), T("control v%d   informes %u (esperaron %u)   vibraciones %u"), x.version,
                (unsigned)x.informes, (unsigned)x.saltados, (unsigned)x.vibraciones);
       texto(28, 174, 20, BLANCO, l);
-      snprintf(l, sizeof(l), "teclas %u   clics %u   movimientos del ratón %u", (unsigned)x.teclas,
+      snprintf(l, sizeof(l), T("teclas %u   clics %u   movimientos del ratón %u"), (unsigned)x.teclas,
                (unsigned)x.clics, (unsigned)x.movimientos);
       texto(28, 204, 20, BLANCO, l);
+      if (sInfo.sesionDesdeMs) {
+         unsigned s = (unsigned)((ahora - sInfo.sesionDesdeMs) / 1000);
+         int k = snprintf(l, sizeof(l), T("sesión %u:%02u:%02u"), s / 3600, s / 60 % 60, s % 60);
+         if (quedan >= 0) {
+            unsigned q = (unsigned)(quedan / 1000);
+            snprintf(l + k, sizeof(l) - (size_t)k, T("   quedan %u:%02u:%02u%s"), q / 3600, q / 60 % 60, q % 60,
+                     sUi.finServidorMs ? T(" (aviso de GeForce NOW)") : T(" (cuenta gratis)"));
+         }
+         texto(28, 234, 20, BLANCO, l);
+      }
    }
 }
 
@@ -2013,6 +2112,8 @@ int main(int argc, char **argv)
          if (sInfo.estado == GFN_PREPARANDO && ultimoEstado != GFN_JUGANDO) {
             sVideo.reiniciar = 1; // (abajo, solo con la app al frente)
             sUi.verEstad = 0;
+            sUi.finServidorMs = 0;
+            sUi.avisosTiempo = 0;
             tj_cerrar();
          }
          if (sInfo.estado == GFN_JUGANDO) {
@@ -2045,6 +2146,7 @@ int main(int argc, char **argv)
       botones();
       vibrar(gfn_ahora_ms(), sInfo.estado == GFN_JUGANDO);
       if (enPartida) {
+         avisos_tiempo(gfn_ahora_ms());
          decodificar();
       }
 

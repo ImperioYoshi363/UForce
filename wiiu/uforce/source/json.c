@@ -1,6 +1,8 @@
 #include "json.h"
 
+#include <stdarg.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -412,4 +414,104 @@ size_t json_escapar(char *dst, size_t n, const char *s)
       dst[k < n ? k : n - 1] = 0;
    }
    return k;
+}
+
+// ---------------------------------------------------------------- resumen para el registro
+
+typedef struct
+{
+   char *d;
+   size_t n, k;
+   const char *saltar;
+} Resumen;
+
+static int saltada(const char *saltar, const char *clave)
+{
+   size_t l = strlen(clave);
+   for (const char *p = saltar; p && *p;) {
+      const char *c = strchr(p, ',');
+      size_t m = c ? (size_t)(c - p) : strlen(p);
+      if (m == l && strncmp(p, clave, l) == 0) {
+         return 1;
+      }
+      p = c ? c + 1 : NULL;
+   }
+   return 0;
+}
+
+static void poner(Resumen *r, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void poner(Resumen *r, const char *fmt, ...)
+{
+   va_list ap;
+   va_start(ap, fmt);
+   int m = vsnprintf(r->k < r->n ? r->d + r->k : NULL, r->k < r->n ? r->n - r->k : 0, fmt, ap);
+   va_end(ap);
+   if (m > 0) {
+      r->k += (size_t)m;
+   }
+}
+
+static void resumir(Resumen *r, const Json *o, const char *ruta, int nivel)
+{
+   for (const Json *c = o->hijo; c; c = c->sig) {
+      const char *nombre = c->clave ? c->clave : "?";
+      if (saltada(r->saltar, nombre)) {
+         continue;
+      }
+      char sub[160];
+      snprintf(sub, sizeof(sub), "%s%s%.60s", ruta, ruta[0] ? "." : "", nombre);
+      const char *sep = r->k ? ", " : "";
+      switch (c->tipo) {
+      case JSON_NULO:
+         poner(r, "%s%s=null", sep, sub);
+         break;
+      case JSON_BOOL:
+         poner(r, "%s%s=%s", sep, sub, c->numero ? "si" : "no");
+         break;
+      case JSON_NUMERO:
+         poner(r, "%s%s=%.15g", sep, sub, c->numero);
+         break;
+      case JSON_OBJETO:
+         if (nivel < 4) {
+            resumir(r, c, sub, nivel + 1);
+         } else {
+            poner(r, "%s%s={...}", sep, sub);
+         }
+         break;
+      case JSON_LISTA: {
+         int cuantos = json_cuantos(c);
+         poner(r, "%s%s=[%d]", sep, sub, cuantos);
+         if (cuantos > 0 && c->hijo->tipo == JSON_OBJETO && nivel < 4) {
+            char cero[168];
+            snprintf(cero, sizeof(cero), "%s[0]", sub);
+            resumir(r, c->hijo, cero, nivel + 1);
+         }
+         break;
+      }
+      case JSON_TEXTO: {
+         Json *dentro = c->texto[0] == '{' && nivel < 4 ? json_leer(c->texto) : NULL;
+         if (dentro && dentro->tipo == JSON_OBJETO) {
+            resumir(r, dentro, sub, nivel + 1);
+         } else if (strlen(c->texto) <= 24) {
+            poner(r, "%s%s=%s", sep, sub, c->texto);
+         } else {
+            poner(r, "%s%s=(%d letras)", sep, sub, (int)strlen(c->texto));
+         }
+         json_liberar(dentro);
+         break;
+      }
+      }
+   }
+}
+
+size_t json_resumen(const Json *o, const char *saltar, char *d, size_t n)
+{
+   Resumen r = {d, n, 0, saltar};
+   if (n) {
+      d[0] = 0;
+   }
+   if (o && o->tipo == JSON_OBJETO) {
+      resumir(&r, o, "", 0);
+   }
+   return r.k;
 }

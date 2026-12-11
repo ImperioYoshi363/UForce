@@ -136,6 +136,7 @@ int main(int argc, char **argv)
    uint32_t version = 0, cuadros = 0, claves = 0;
    uint64_t bytes = 0, primerCuadro = 0;
    int pedido = 0, dejado = 0, vuelto = 0, res = 3; // 3 = se acabo el tiempo
+   int limite = 0;                                  // ya se imprimio el limite
    GfnEstado antes = GFN_TRABAJANDO;
    for (int ms = 0; ms < 150000; ms += 5) {
       gfn_info(&sInfo);
@@ -145,6 +146,10 @@ int main(int argc, char **argv)
          if (sInfo.estado != antes) {
             fprintf(stderr, "[prueba] %s -> %s\n", NOMBRES[antes], NOMBRES[sInfo.estado]);
             antes = sInfo.estado;
+         }
+         if (sInfo.sesionDesdeMs && !limite) {
+            limite = 1;
+            printf("LIMITE %d s\n", sInfo.limiteS);
          }
       }
       // la cola de cuadros, como el hilo principal de la consola
@@ -172,6 +177,14 @@ int main(int argc, char **argv)
          mando_de_prueba(gfn_ahora_ms() - primerCuadro, &m);
          stream_mando(&m);
          teclado_raton_de_prueba(gfn_ahora_ms() - primerCuadro);
+      }
+      int codigo, seg;
+      if (stream_tomar_aviso_tiempo(&codigo, &seg)) {
+         printf("AVISO TIEMPO codigo %d | %d s\n", codigo, seg);
+      }
+      uint32_t falta;
+      if (stream_tomar_falta(&falta)) {
+         printf("FALTA %u s\n", (unsigned)(falta / 1000));
       }
       StVibracion vib;
       if (stream_tomar_vibracion(&vib)) {
@@ -203,7 +216,8 @@ int main(int argc, char **argv)
          dejado = 1;
          gfn_dejar();
       }
-      if (strcmp(modo, "jugar") == 0 && !dejado && primerCuadro && gfn_ahora_ms() - primerCuadro >= 1000u * segundos) {
+      if (strcmp(modo, "jugar") == 0 && !dejado && primerCuadro && gfn_ahora_ms() - primerCuadro >= 1000u * segundos &&
+          sInfo.estado == GFN_JUGANDO) {
          PcEstad s;
          uint32_t cola, desbordes;
          stream_estad(&s, &cola, &desbordes);

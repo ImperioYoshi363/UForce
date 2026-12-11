@@ -13,7 +13,7 @@
 #define ARCHIVO CARPETA "/ajustes.txt"
 
 static int sIdioma = -1;
-static int sKbps = -1, sTwcc = -1; // -1 = no estan en el archivo
+static int sKbps = -1, sTwcc = -1, sCorte = -1; // -1 = no estan en el archivo
 
 void ajustes_cargar(void)
 {
@@ -36,11 +36,13 @@ void ajustes_cargar(void)
          sKbps = atoi(v);
       } else if (strcmp(l, "twcc") == 0 && (strcmp(v, "0") == 0 || strcmp(v, "1") == 0)) {
          sTwcc = atoi(v);
+      } else if (strcmp(l, "corte") == 0 && atoi(v) >= 5 && atoi(v) <= 3600) {
+         sCorte = atoi(v);
       }
    }
    fclose(f);
-   WHBLogPrintf("ajustes: idioma %s, kbps %d, twcc %d (-1 = lo normal)",
-                sIdioma >= 0 ? idioma_clave(sIdioma) : "(el de la consola)", sKbps, sTwcc);
+   WHBLogPrintf("ajustes: idioma %s, kbps %d, twcc %d, corte %d (-1 = lo normal)",
+                sIdioma >= 0 ? idioma_clave(sIdioma) : "(el de la consola)", sKbps, sTwcc, sCorte);
 }
 
 int ajustes_idioma(void)
@@ -66,6 +68,9 @@ static int guardar(void)
    if (sTwcc >= 0) {
       fprintf(f, "twcc=%d\n", sTwcc);
    }
+   if (sCorte > 0) {
+      fprintf(f, "corte=%d\n", sCorte);
+   }
    if (fclose(f) != 0) {
       WHBLogPrint("ajustes: no se pudo terminar de escribir ajustes.txt");
       return -1;
@@ -87,4 +92,15 @@ int ajustes_poner_idioma(int i)
 {
    sIdioma = i >= 0 && i < NUM_IDIOMAS ? i : IDIOMA_ES;
    return guardar();
+}
+
+int ajustes_corte(void)
+{
+#ifdef GFN_PRUEBA_PC
+   const char *e = getenv("UFORCE_CORTE_S"); // en la PC la prueba no tiene ajustes.txt
+   if (e && atoi(e) > 0) {
+      return atoi(e);
+   }
+#endif
+   return sCorte > 0 ? sCorte : 0;
 }

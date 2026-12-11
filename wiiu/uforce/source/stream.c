@@ -1,6 +1,8 @@
 #include "stream.h"
 
+#include "ajustes.h"
 #include "idioma.h"
+#include "json.h"
 #include "rtc/plat.h"
 
 #include <coreinit/mutex.h>
@@ -20,6 +22,8 @@
 #define AU_MAX (2 * 1024 * 1024)
 #define CADA_CLAVE_MS 500         // entre pedidos de cuadro clave mientras la imagen esta detenida esperandolo
 #define CONGELADO_MS 250          // sin cuadros nuevos mas que esto: se anota en el registro
+#define CORTE_PRUEBA_MS 10000     // lo que dura el corte de prueba (corte= en ajustes.txt): menos que los ~16 s
+                                  // tras los que NVIDIA suelta a la consola, para ver que el video vuelve solo
 #define ESPERA_CONEXION_MS 40000  // de arrancar al primer cuadro (el candidato del servidor llega por la senalizacion)
 #define MAX_PENDIENTES 8          // candidatos remotos esperando al hilo de la conexion
 
@@ -50,6 +54,10 @@ static char sMotivo[160];
 // solo el hilo de la conexion
 static uint64_t sInicio, sUltimaClave, sUltimoInforme;
 static uint32_t sMensajes, sCuadrosRecibidos, sAudQuitados;
+// prueba de corte (corte= en ajustes.txt): a los sCorteS s del primer cuadro se corta la red; una vez por cada vez
+// que se abre la app
+static uint64_t sPrimerCuadro;
+static int sCorteS, sCorteHecho;
 // congelamientos: cuanto llego (y se perdio) entre un cuadro encolado y el siguiente
 static uint64_t sUltimoEncolado;
 static uint32_t sTiradosCola, sCongelados, sMsCongelado;
@@ -58,6 +66,9 @@ static uint32_t sAlEncolar[4]; // recibidos, tirados por la cola, tirados y resi
 static uint64_t sCanalesMs, sCanalesUs, sUltimoLatido, sUltimoMando, sUltimoAudio;
 static uint32_t sMandoEnviado, sCambiosAnotados, sDesconocidos;
 static int sHapticaAvisada; // ya se le dijo al servidor que el control vibra
+static volatile uint32_t sUltimoCuadroMs; // plat_ms del ultimo cuadro que llego (32 bits: se lee sin candado)
+static volatile int sFinServidor;         // llego exitMessage
+static uint32_t sLargos;                  // SESSION_LENGTH_TIMER que llegaron por esta conexion
 static uint32_t sControlAntes; // botones y gatillos (bits 16 y 17) del ultimo estado mandado
 static uint32_t sMsgControl, sMsgOtros; // mensajes de control_channel y de los demas canales (para el registro)
 
@@ -73,6 +84,9 @@ static EnMando sMando;
 static uint32_t sMandoVersion;
 static StVibracion sVib;
 static int sVibNueva;
+static int sAvisoCodigo, sAvisoSegundos, sAvisoNuevo; // el ultimo timerNotification
+static uint32_t sFaltaMs;                            // beforeEventMS del ultimo SESSION_LENGTH_TIMER
+static int sFaltaNueva;
 static StEstadExtra sExtra;
 // teclas y botones del raton, en orden; el movimiento del raton que todavia no se mando se va sumando aparte
 typedef struct
@@ -168,6 +182,96 @@ static void en_entrada(const uint8_t *d, int n)
    }
 }
 
+// SESSION_LENGTH_TIMER llega dentro de customMessage (otro JSON en texto) y su "data" (otro JSON en texto) trae
+// messageType, tracingData y timerData. En la consola (10 dic 2026, cuenta gratis) timerData fue {timerType DEFAULT,
+// presentDurationMS 0, beforeEventMS 3599892} a los 7 s de darse el servidor: beforeEventMS es lo que le falta a la
+// sesion. Eso pasa a la pantalla (stream_tomar_falta). Al registro: el primero con todo lo sencillo de "data" (sin
+// tracingData, que son identificadores; en pedazos de 400 letras, el registro de la consola corta en 512) y los
+// siguientes, hasta 10, en corto.
+static void leer_largo(const Json *j)
+{
+   const char *cm = json_texto(j, "customMessage");
+   Json *dentro = cm ? json_leer(cm) : NULL;
+   const Json *o = dentro ? dentro : j;
+   Json *dc = json_campo(o, "data");
+   Json *dj = dc && dc->tipo == JSON_TEXTO ? json_leer(dc->texto) : NULL;
+   const Json *d = dj ? dj : dc && dc->tipo == JSON_OBJETO ? dc : o;
+   const Json *td = json_campo(d, "timerData");
+   double falta = json_numero(td, "beforeEventMS", -1.0);
+   if (!sLargos++) {
+      char l[1600];
+      json_resumen(d, "tracingData", l, sizeof(l));
+      int largo = (int)strlen(l), partes = (largo + 399) / 400;
+      if (partes <= 1) {
+         plat_log("stream: SESSION_LENGTH_TIMER%s: %s", d == o ? " (sin data)" : "",
+                  largo ? l : "(vacio o no se pudo leer)");
+      }
+      for (int i = 0; partes > 1 && i < partes; i++) {
+         plat_log("stream: SESSION_LENGTH_TIMER (%d/%d): %.400s", i + 1, partes, l + i * 400);
+      }
+   } else if (sLargos <= 10) {
+      const char *tipo = json_texto(td, "timerType");
+      plat_log("stream: SESSION_LENGTH_TIMER %u: %s, beforeEventMS %.0f, presentDurationMS %.0f", (unsigned)sLargos,
+               tipo ? tipo : "?", falta, json_numero(td, "presentDurationMS", -1.0));
+   }
+   if (falta >= 0.0 && falta < 4e9) {
+      OSLockMutex(&sCola);
+      sFaltaMs = (uint32_t)falta;
+      sFaltaNueva = 1;
+      OSUnlockMutex(&sCola);
+   }
+   json_liberar(dj);
+   json_liberar(dentro);
+}
+
+// Lo que importa de control_channel (JSON): el fin de la partida que decide el servidor (exitMessage: no es que
+// se perdio la conexion), los avisos del tiempo (timerNotification, en las dos formas que se conocen:
+// {"timerNotification":{"code","secondsLeft"}} como la lee CloudNow y {"type":"timerNotification","code",
+// "secondsLeft"} como OpenNOW-Vita) y SESSION_LENGTH_TIMER (lo que le falta a la sesion).
+static void en_control(const uint8_t *d, int n)
+{
+   int fin = contiene(d, n, "exitMessage");
+   int tiempo = contiene(d, n, "timerNotification");
+   int largo = contiene(d, n, "SESSION_LENGTH_TIMER");
+   if (!fin && !tiempo && !largo) {
+      return;
+   }
+   char *t = malloc((size_t)n + 1);
+   if (!t) {
+      return;
+   }
+   memcpy(t, d, (size_t)n);
+   t[n] = 0;
+   Json *j = json_leer(t);
+   if (fin && json_campo(j, "exitMessage")) {
+      sFinServidor = 1;
+      plat_log("stream: el servidor termino la partida (exitMessage)");
+   }
+   if (tiempo) {
+      Json *a = json_campo(j, "timerNotification");
+      if (!a || a->tipo != JSON_OBJETO) {
+         const char *tipo = json_texto(j, "type");
+         a = tipo && strcmp(tipo, "timerNotification") == 0 ? j : NULL;
+      }
+      if (a) {
+         double s = json_numero(a, "secondsLeft", -1.0);
+         int codigo = (int)json_numero(a, "code", 0.0);
+         int seg = s >= 0.0 && s < 1e7 ? (int)s : -1;
+         plat_log("stream: aviso del tiempo de GeForce NOW: codigo %d, quedan %d s", codigo, seg);
+         OSLockMutex(&sCola);
+         sAvisoCodigo = codigo;
+         sAvisoSegundos = seg;
+         sAvisoNuevo = 1;
+         OSUnlockMutex(&sCola);
+      }
+   }
+   if (largo) {
+      leer_largo(j);
+   }
+   json_liberar(j);
+   free(t);
+}
+
 static void en_mensaje(void *ud, const char *canal, int texto, const uint8_t *d, int n)
 {
    (void)ud;
@@ -176,10 +280,13 @@ static void en_mensaje(void *ud, const char *canal, int texto, const uint8_t *d,
       en_entrada(d, n);
       return;
    }
+   if (texto && strcmp(canal, "control_channel") == 0) {
+      en_control(d, n);
+   }
    // control_channel manda unos 40 mensajes al empezar: al registro van los primeros y luego uno de cada 200, mas
    // los avisos del tiempo que queda (para la fase 4)
    uint32_t k = strcmp(canal, "control_channel") == 0 ? ++sMsgControl : ++sMsgOtros;
-   if (k <= 8 || k % 200 == 0 || (texto && contiene(d, n, "timerNotification"))) {
+   if (k <= 8 || k % 200 == 0 || (texto && (contiene(d, n, "timerNotification") || contiene(d, n, "exitMessage")))) {
       anotar_mensaje(canal, texto, d, n);
    }
 }
@@ -236,7 +343,10 @@ static void en_video(void *ud, const uint8_t *au, int n, int clave)
    if (n <= 0) {
       return;
    }
-   sCuadrosRecibidos++;
+   if (!sCuadrosRecibidos++) {
+      sPrimerCuadro = plat_ms();
+   }
+   sUltimoCuadroMs = (uint32_t)plat_ms();
    if (sCuadrosRecibidos == 1) {
       plat_log("stream: primer cuadro a los %.1f s: %d bytes, %s", (double)(plat_ms() - sInicio) / 1000.0, n,
                clave ? "IDR" : "no IDR");
@@ -512,6 +622,12 @@ static int hilo(int argc, void *argv)
       int e = pc_paso(sPc, 2);
       audio_paso();
       uint64_t ahora = plat_ms();
+      if (sCorteS && !sCorteHecho && sPrimerCuadro && ahora - sPrimerCuadro >= (uint64_t)sCorteS * 1000) {
+         sCorteHecho = 1;
+         plat_log("stream: PRUEBA (corte=%d en ajustes.txt): la red se corta %d s, como si se cayera el Wi-Fi",
+                  sCorteS, CORTE_PRUEBA_MS / 1000);
+         pc_simular_corte(sPc, CORTE_PRUEBA_MS);
+      }
       if (ahora - sUltimoAudio >= 1000) {
          // los numeros del audio, cada segundo (audio_estad saca promedios desde la llamada anterior)
          AudioEstad a;
@@ -550,7 +666,7 @@ static int hilo(int argc, void *argv)
       int esperando = sEsperarClave;
       OSUnlockMutex(&sCola);
       // Mientras se espera un IDR (la cola se lleno o el decodificador fallo) la imagen esta detenida: se pide (PLI)
-      // y, si no llega, se vuelve a pedir. (pc.c manda como mucho un PLI por segundo.)
+      // y, si no llega, se vuelve a pedir. (pc.c manda como mucho un PLI cada 300 ms.)
       if (esperando && sCuadrosRecibidos && ahora - sUltimaClave >= CADA_CLAVE_MS) {
          OSLockMutex(&sCola);
          sPedirClave = 0;
@@ -582,6 +698,8 @@ int stream_crear(const char *oferta, const PcOpciones *op, char *respuesta, int 
    stream_terminar();
    sSalir = 0;
    sMensajes = sCuadrosRecibidos = sAudQuitados = 0;
+   sPrimerCuadro = 0;
+   sCorteS = ajustes_corte();
    sUltimoEncolado = 0;
    sTiradosCola = sCongelados = sMsCongelado = 0;
    memset(sAlEncolar, 0, sizeof(sAlEncolar));
@@ -590,6 +708,9 @@ int stream_crear(const char *oferta, const PcOpciones *op, char *respuesta, int 
    sCanalesMs = sCanalesUs = sUltimoLatido = sUltimoMando = sUltimoAudio = 0;
    sMandoEnviado = sCambiosAnotados = sDesconocidos = sControlAntes = 0;
    sHapticaAvisada = 0;
+   sUltimoCuadroMs = (uint32_t)plat_ms();
+   sFinServidor = 0;
+   sLargos = 0;
    sMsgControl = sMsgOtros = 0;
    OSLockMutex(&sCola);
    sIni = sCuantos = sTomada = 0;
@@ -601,6 +722,8 @@ int stream_crear(const char *oferta, const PcOpciones *op, char *respuesta, int 
    sMandoVersion = 1; // distinto de sMandoEnviado: el primer estado (todo suelto) sale en cuanto se pueda
    memset(&sVib, 0, sizeof(sVib));
    sVibNueva = 0;
+   sAvisoNuevo = 0;
+   sFaltaNueva = 0;
    memset(&sExtra, 0, sizeof(sExtra));
    sEvIni = sEvN = 0;
    sMovX = sMovY = 0;
@@ -745,6 +868,37 @@ void stream_estad(PcEstad *e, uint32_t *encolados, uint32_t *desbordes)
    OSUnlockMutex(&sCola);
    *encolados = (uint32_t)sCuantos;
    *desbordes = sDesbordes;
+}
+
+void stream_salud(StSalud *s)
+{
+   s->sinVideoMs = (uint32_t)plat_ms() - sUltimoCuadroMs;
+   s->finServidor = sFinServidor;
+}
+
+int stream_tomar_aviso_tiempo(int *codigo, int *segundos)
+{
+   OSLockMutex(&sCola);
+   int hay = sAvisoNuevo;
+   if (hay) {
+      *codigo = sAvisoCodigo;
+      *segundos = sAvisoSegundos;
+      sAvisoNuevo = 0;
+   }
+   OSUnlockMutex(&sCola);
+   return hay;
+}
+
+int stream_tomar_falta(uint32_t *ms)
+{
+   OSLockMutex(&sCola);
+   int hay = sFaltaNueva;
+   if (hay) {
+      *ms = sFaltaMs;
+      sFaltaNueva = 0;
+   }
+   OSUnlockMutex(&sCola);
+   return hay;
 }
 
 int stream_tomar_cuadro(StCuadro *c)

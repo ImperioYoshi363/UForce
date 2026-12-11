@@ -78,6 +78,8 @@ int pc_socket(const Pc *pc);
 int pc_enviar(Pc *pc, const char *canal, int texto, const void *d, int n);
 int pc_sin_confirmar(const Pc *pc); // lo mandado por los canales de datos que el servidor todavia no confirmo
 void pc_pedir_clave(Pc *pc);
+// Prueba: durante 'ms' no manda ni recibe nada, como si se cayera el Wi-Fi.
+void pc_simular_corte(Pc *pc, uint32_t ms);
 void pc_poner_tasa(Pc *pc, uint32_t bps);
 void pc_estad(const Pc *pc, PcEstad *e);
 PcEstado pc_estado(const Pc *pc);
